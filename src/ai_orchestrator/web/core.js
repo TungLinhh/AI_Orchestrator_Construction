@@ -592,7 +592,7 @@ Object.assign(STR.vi, {
   "prov.live_sub":
     "lượt chạy dùng quota model miễn phí và làm việc thật; giữ server này chạy trong khi task thực hiện",
   "prov.demo_sub":
-    "server này trả lời bằng output có sẵn — không có gì bấm ở đây hoàn thành thật được; dùng server live để làm việc thật",
+    "server này trả về output mô phỏng rõ ràng; ba mẫu công khai được đánh dấu scripted và không phải nghiệm thu thật — dùng server live để làm việc thật",
 });
 function tr(key, fallback) {
   if (state.lang === "vi" && Object.hasOwn(STR.vi, key)) return STR.vi[key];
@@ -663,6 +663,7 @@ Object.assign(STR.vi, {
   "status.completed": "Hoàn tất",
   "status.failed": "Thất bại",
   "status.waiting_for_approval": "Chờ duyệt",
+  "status.needs_changes": "Cần sửa",
   "status.waiting_for_input": "Chờ đầu vào",
   "status.pending": "Chờ duyệt",
   "status.approved": "Đã duyệt",
@@ -773,14 +774,14 @@ function paintStatic() {
 
 /* The provider pill: what actually runs when Run is pressed.
 
-   `fake` (the dev/verify server) answers with a scripted canned output, so no
-   task pressed there can ever genuinely finish — every one of them failed
-   `output_contract_unmet` producing `proposal_count, scripted`. `openrouter`
-   (the chairman's server) spends the free-model quota and does the work. The
-   mode is painted on both run controls because a button that promises a model
-   while the server runs a script is a lie the page must not tell. */
+   `fake` (the dev/verify server) answers deterministically. For an ordinary
+   task that is a generic scripted answer; for the three public templates it is
+   a simulated deliverable that satisfies the declared contract and carries
+   `scripted: true`. `openrouter` spends the free-model quota and does the real
+   work. The mode is painted on both run controls because a button that promises
+   a model while the server runs a script is a lie the page must not tell. */
 function paintProvider() {
-  const live = (PROVIDER || "") !== "fake";
+  const live = !["fake", "scripted", "deterministic"].includes(PROVIDER || "fake");
   const pill = (extra) =>
     `<span class="pill ${live ? "ok" : "bad"}">${live ? tr("prov.live", "Live model") : tr("prov.demo", "Simulated runs")}</span>` +
     (extra || "");
@@ -789,10 +790,16 @@ function paintProvider() {
     pill(
       live
         ? `<span> · ${tr("prov.live_sub", "runs spend the free-model quota and do the work; keep this server running while a task executes")}</span>`
-        : `<span> · ${tr("prov.demo_sub", "this server answers with canned outputs — nothing pressed here can genuinely finish; use the live server for real work")}</span>`,
+        : `<span> · ${tr("prov.demo_sub", "this server answers with explicit simulated outputs; the three public templates are marked scripted and are not live acceptance — use the live server for real work")}</span>`,
     ),
   );
   setHTML("runProvider", pill(""));
+  const mode = document.getElementById("executionMode");
+  if (mode) {
+    mode.textContent = live ? tr("prov.live", "Live model") : tr("prov.demo", "Simulated runs");
+    mode.className = `pill ${live ? "ok" : "bad"}`;
+    mode.title = live ? tr("prov.live_sub", "Runs use the configured model") : tr("prov.demo_sub", "Simulated output; not live acceptance");
+  }
 }
 
 /* ---------------- state ---------------- */

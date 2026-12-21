@@ -154,6 +154,21 @@ class Settings(BaseSettings):
     native_workflow_concurrency: int = Field(default=4, ge=1, le=32)
     task_execution_lease_s: int = Field(default=120, ge=15, le=3600)
     task_execution_heartbeat_s: int = Field(default=5, ge=1, le=60)
+    # A hidden template may be exercised on a dedicated acceptance server before
+    # it is offered to users. Off by default; the public catalogue still contains
+    # only templates accepted through a successful real-model run.
+    procurement_rfq_acceptance_enabled: bool = False
+    #: Durable ceiling for physical model submissions attributable to one RFQ.
+    #: The admission ledger counts reserve rows, so retries/fallbacks/restarts
+    #: share the same budget and cap+1 is refused before the network.
+    procurement_rfq_physical_call_cap: int = Field(default=3, ge=1, le=50)
+    #: A campaign is the operator-granted envelope across several RFQ tasks and
+    #: revisions. Empty means no campaign cap; an acceptance run must set both a
+    #: stable id and a positive cap, and the server -- not the browser -- puts
+    #: them on every RFQ task. A revision inherits the same campaign and cannot
+    #: mint a fresh quota by creating another task.
+    procurement_rfq_campaign_id: str = Field(default="", max_length=120)
+    procurement_rfq_campaign_physical_call_cap: int = Field(default=0, ge=0, le=1000)
 
     # -------------------------------------------------------------- model --
     # 'fake' is a deterministic scripted provider: full pipeline, zero spend,

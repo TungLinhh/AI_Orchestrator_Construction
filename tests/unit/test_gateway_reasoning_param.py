@@ -7,7 +7,8 @@ import json
 import httpx
 import pytest
 
-from ai_orchestrator.domain.errors import ModelUnavailable, ValidationError
+from ai_orchestrator.domain.accounting import AccountingStatus
+from ai_orchestrator.domain.errors import ValidationError
 from ai_orchestrator.models.gateway import ModelCandidate, ModelRequest
 from ai_orchestrator.models.providers import OpenAICompatibleProvider, _parse_openai_response
 
@@ -63,7 +64,7 @@ def test_malformed_reasoning_rejected_before_network() -> None:
         ModelCandidate(provider="openrouter", model="m", reasoning="off")  # type: ignore[arg-type]
 
 
-def test_parser_still_rejects_reasoning_above_completion() -> None:
+def test_parser_quarantines_reasoning_above_completion_without_losing_content() -> None:
     candidate = ModelCandidate(provider="openrouter", model="dots-studio/dots-3-note-preview:free")
     body = {
         "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
@@ -73,8 +74,10 @@ def test_parser_still_rejects_reasoning_above_completion() -> None:
             "completion_tokens_details": {"reasoning_tokens": 72},
         },
     }
-    with pytest.raises(ModelUnavailable, match="inconsistent completion/reasoning usage"):
-        _parse_openai_response(body, candidate, 1)
+    response = _parse_openai_response(body, candidate, 1)
+    assert response.text == "ok"
+    assert response.accounting_status is AccountingStatus.QUARANTINED
+    assert response.verified_usage is None
 
 
 DOTS = "dots-studio/dots-3-note-preview:free"

@@ -301,6 +301,18 @@ class AgentContext(BaseModel):
     delegation_path: DelegationPath = Field(default_factory=DelegationPath)
     delegation_limits: DelegationLimits = Field(default_factory=DelegationLimits.platform_default)
     budget: BudgetEnvelope
+    #: The mutable pre-call admission ledger for this execution. Excluded from
+    #: every serialization: it is live run state, not contract data. The runtime
+    #: hands it to the gateway, which reserves before each physical model
+    #: submission (retries and fallbacks included) and settles only on verified
+    #: usage. Sharing one instance is what bounds a whole execution; a fresh one
+    #: per call would hand every turn the full task ceiling again.
+    budget_state: Any = Field(default=None, exclude=True, repr=False)
+    #: The durable admission ledger for this execution (same run-state rules as
+    #: `budget_state`). The gateway writes a reserve row before every physical
+    #: model POST and settles only its own submission, so a restart honors what
+    #: earlier attempts already held and spent. `None` keeps the in-memory path.
+    budget_admission: Any = Field(default=None, exclude=True, repr=False)
     autonomy_level: AutonomyLevel = AutonomyLevel.L1_LOW_RISK_AUTONOMOUS
     run_mode: RunMode = RunMode.LIVE
     model_profile: str = "default"

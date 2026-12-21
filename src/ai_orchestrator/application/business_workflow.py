@@ -31,19 +31,26 @@ from ai_orchestrator.domain.business_workflow import (
     RUBRIC_SPEC,
     WORKFLOWS,
     WorkflowStage,
+    compose_cv_assessment_reasons,
+    cv_assessment_summaries,
     hiring_blocker,
+    match_report,
     passing_interview_candidates,
     score_cv,
-    validate_match,
 )
 from ai_orchestrator.domain.contracts import Actor
 from ai_orchestrator.domain.enums import ActorType, EventType, RunMode
 from ai_orchestrator.domain.errors import PreconditionError, ValidationError
 from ai_orchestrator.domain.hiring_process import JD_SECTIONS
 from ai_orchestrator.domain.procurement_intake import fixture_references
+from ai_orchestrator.domain.procurement_negotiation import negotiation_facts, validate_negotiation
 from ai_orchestrator.domain.state_machines import Transition
 from ai_orchestrator.domain.workflow_lifecycle import WorkflowKind
-from ai_orchestrator.domain.workflow_text import validate_generated_text
+from ai_orchestrator.domain.workflow_text import (
+    validate_generated_text,
+    validate_jd_authority,
+    validate_jd_kpis,
+)
 from ai_orchestrator.integrations.recruitment_mail import RecruitmentMailbox
 from ai_orchestrator.persistence.base import utcnow
 from ai_orchestrator.persistence.models import (
@@ -60,6 +67,7 @@ from ai_orchestrator.persistence.session import Database
 from ai_orchestrator.telemetry.logging import get_logger
 
 logger = get_logger(__name__)
+_SCORING_SUMMARY_POLICY = "source_composed_reasons_and_notes_v2"
 SYSTEM = Actor(id="workflow-controller", kind=ActorType.SYSTEM, display_name="Workflow controller")
 
 
@@ -91,14 +99,27 @@ def validate_artifact(
         )
         if any(not isinstance(v, str) or len(v.strip()) < 20 for v in values):
             raise ValueError("Every JD section needs substantive content")
+        authority = (
+            sections["Thẩm quyền (DOA)"]
+            if isinstance(sections, dict)
+            else next(row["content"] for row in sections if row["name"] == "Thẩm quyền (DOA)")
+        )
+        validate_jd_authority(authority)
+        kpi_section = (
+            sections["KPI"]
+            if isinstance(sections, dict)
+            else next(row["content"] for row in sections if row["name"] == "KPI")
+        )
+        validate_jd_kpis(kpi_section, output["kpis"])
     elif key == "rubric":
         rows = output["criteria"]
-        if len(rows) != len(RUBRIC_SPEC) or {r["key"]: r["max_points"] for r in rows} != dict(
-            RUBRIC_SPEC
-        ):
+        spec = brief.get("rubric_spec") or [{"key": k, "max_points": w} for k, w in RUBRIC_SPEC]
+        if len(rows) != len(spec) or {r["key"]: r["max_points"] for r in rows} != {
+            r["key"]: r["max_points"] for r in spec
+        }:
             raise ValueError("Rubric keys and weights must equal the proposed specification")
-        if output["threshold"] != 70:
-            raise ValueError("This run's proposed threshold is 70, not a dossier rule")
+        if output["threshold"] != brief.get("rubric_threshold", 70):
+            raise ValueError("Rubric threshold must equal the confirmed hiring brief")
     elif key == "scoring":
         cvs = {c["candidate_id"]: c for c in prior["cv_intake"]["cvs"]}
         rows = output["candidates"]
@@ -108,7 +129,11 @@ def validate_artifact(
             if not all(row.get(k) for k in ("strengths", "gaps", "interview_questions")):
                 raise ValueError("Every CV needs strengths, gaps and targeted interview questions")
             try:
-                row["score"] = score_cv(row["criteria"], cvs[row["candidate_id"]]["text"])
+                row["score"] = score_cv(
+                    row["criteria"],
+                    cvs[row["candidate_id"]]["text"],
+                    prior["rubric"].get("criteria") or brief.get("rubric_spec"),
+                )
             except ValueError as exc:
                 raise ValueError("Candidate " + row["candidate_id"][:12] + ": " + str(exc)) from exc
             row["source_sha256"] = row["candidate_id"]
@@ -151,12 +176,41 @@ def validate_artifact(
         expected = {r["material_id"]: r for r in brief["boq"]}
         if len(rows) != len(expected) or {r["material_id"] for r in rows} != set(expected):
             raise ValueError("Material plan must cover every BOQ material exactly once")
-        if any(r.get("quantity") != expected[r["material_id"]]["quantity"] for r in rows):
-            raise ValueError("Material plan quantities must equal the BOQ")
+        for row in rows:
+            material = expected[row["material_id"]]
+            if any(
+                row.get(field) != material[field]
+                for field in ("quantity", "technical_spec", "long_lead")
+            ):
+                raise ValueError(
+                    "Material plan quantities, specifications and long-lead flags "
+                    "must equal the BOQ"
+                )
     elif key == "rfq":
         supplier_ids = {s["supplier_id"] for s in brief["suppliers"]}
-        if len(set(output["supplier_ids"])) < 3 or set(output["supplier_ids"]) != supplier_ids:
-            raise ValueError("RFQ must cover at least three supplied vendors")
+        if (
+            len(output["supplier_ids"]) != len(supplier_ids)
+            or set(output["supplier_ids"]) != supplier_ids
+        ):
+            raise ValueError("RFQ must cover every supplied vendor exactly once")
+        quotes = {
+            (supplier["supplier_id"], quote["material_id"]): quote
+            for supplier in brief["suppliers"]
+            for quote in supplier["quotes"]
+        }
+        register = output["quote_register"]
+        if len(register) != len(quotes) or {
+            (row["supplier_id"], row["material_id"]) for row in register
+        } != set(quotes):
+            raise ValueError(
+                "RFQ quote register must cover every supplier/material pair exactly once"
+            )
+        for row in register:
+            source = quotes[(row["supplier_id"], row["material_id"])]
+            if any(row[field] != source[field] for field in ("quantity", "unit_price")):
+                raise ValueError(
+                    "RFQ quote register quantities and prices must match supplied quotations"
+                )
     elif key == "qualification":
         expected = {s["supplier_id"]: s for s in brief["suppliers"]}
         rows = output["suppliers"]
@@ -201,6 +255,28 @@ def validate_artifact(
             (r["supplier_id"], r["material_id"]): r["accepted"]
             for r in prior["quality"]["assessments"]
         }
+        rows = output["comparison"]
+        if len(rows) != len(quotes) or {
+            (row["supplier_id"], row["material_id"]) for row in rows
+        } != set(quotes):
+            raise ValueError("Comparison must cover every supplier/material pair exactly once")
+        for row in rows:
+            pair = (row["supplier_id"], row["material_id"])
+            quote = quotes[pair]
+            pair_eligible = (
+                qualification.get(row["supplier_id"]) in {"green", "yellow"}
+                and quality.get(pair) is True
+            )
+            if (
+                row["total_price"] != quote["quantity"] * quote["unit_price"]
+                or row["delivery_days"] != quote["delivery_days"]
+                or row["warranty_months"] != quote["warranty_months"]
+                or row["eligible"] is not pair_eligible
+            ):
+                raise ValueError(
+                    "Comparison price, delivery, warranty and eligibility must "
+                    "match reviewed source evidence"
+                )
         awards = output["recommended_awards"]
         if len(awards) != len(expected) or {r["material_id"] for r in awards} != set(expected):
             raise ValueError("Award must cover every BOQ material exactly once")
@@ -208,7 +284,7 @@ def validate_artifact(
             pair = (r["supplier_id"], r["material_id"])
             if (
                 pair not in quotes
-                or qualification.get(r["supplier_id"]) == "red"
+                or qualification.get(r["supplier_id"]) not in {"green", "yellow"}
                 or not quality.get(pair)
             ):
                 raise ValueError("Cannot award red suppliers or unapproved material quality")
@@ -219,6 +295,28 @@ def validate_artifact(
                 raise ValueError("Award quantities/prices must match actual BOQ and quotes")
         output["total_vnd"] = sum(r["quantity"] * r["unit_price"] for r in awards)
 
+    elif key == "negotiation":
+        validate_negotiation(output, brief, prior)
+
+
+_FUTURE_EVIDENCE_KEYS = frozenset(
+    {
+        "test_cvs",
+        "interview_technical",
+        "interview_hr",
+        "offer_acceptance",
+        "onboarding_evidence",
+        "delivery",
+    }
+)
+_HIRING_REVIEW_EVIDENCE_KEYS = frozenset(
+    {"interview_technical", "interview_hr", "offer_acceptance", "onboarding_evidence"}
+)
+
+
+def _model_brief(brief: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in brief.items() if key not in _FUTURE_EVIDENCE_KEYS}
+
 
 async def create_workflow(
     session: AsyncSession,
@@ -228,6 +326,16 @@ async def create_workflow(
     brief: dict[str, Any],
     reuse_source: str | None = None,
 ) -> str:
+    if reuse_source and kind == "mep_hiring" and mode == "live":
+        # Retry is a fresh review campaign. Prior human evidence is bound to the
+        # old interviews/offer and must never authorize regenerated artifacts.
+        brief = {
+            key: copy.deepcopy(value)
+            for key, value in brief.items()
+            if key not in _HIRING_REVIEW_EVIDENCE_KEYS
+        }
+    if reuse_source and kind == "procurement" and mode == "live":
+        brief = {key: copy.deepcopy(value) for key, value in brief.items() if key != "delivery"}
     if kind not in WORKFLOWS or mode not in {"simulation", "live"}:
         raise ValidationError("Unknown workflow or run mode")
     if mode == "simulation" and brief.get("synthetic") is not True:
@@ -243,6 +351,16 @@ async def create_workflow(
             raise ValidationError(
                 "Hiring requires a position, one headcount and a valid salary range"
             )
+        from ai_orchestrator.domain.workflow_revision import HiringRubric
+
+        try:
+            HiringRubric(
+                rubric_spec=brief.get("rubric_spec")
+                or [{"key": k, "max_points": w} for k, w in RUBRIC_SPEC],
+                rubric_threshold=brief.get("rubric_threshold", 70),
+            )
+        except ValueError as exc:
+            raise ValidationError("Invalid hiring rubric: " + str(exc)) from exc
         if mode == "simulation" and not brief.get("test_cvs"):
             raise ValidationError("Simulation requires actual CV test attachments to send")
         sop_codes = ["ONX-BO-HR-SOP-004"]
@@ -296,7 +414,7 @@ async def create_workflow(
         raise PreconditionError("Required workflow owner agents are not registered")
     tasks = TaskRepository(session, org)
     root = await tasks.create(
-        title="Tuyển kỹ sư MEP đến onboarding"
+        title="Tuyển " + brief["position"] + " đến onboarding"
         if kind == "mep_hiring"
         else "Chuẩn bị mua vật tư và chọn NCC",
         goal=brief.get("boss_brief", "Complete the ordered O-Nexus workflow"),
@@ -443,8 +561,46 @@ class BusinessWorkflowService:
                 and root.input["business_workflow"] == "mep_hiring"
                 else None
             )
+            active_output = (active.output or {}) if active else {}
+            open_workflow = root.status not in {"completed", "failed", "canceled", "expired"}
+            correction = None
+            requested_input = None
+            if active and open_workflow and active.status == "waiting_for_input":
+                if active_output.get("awaiting_correction"):
+                    correction = {
+                        "stage_key": "delivery",
+                        "match": active_output,
+                        "version": payload_hash(
+                            {
+                                "output": active_output,
+                                "history_count": len(
+                                    root.constraints.get("evidence_corrections", [])
+                                ),
+                            }
+                        ),
+                    }
+                request = active_output.get("request_input")
+                if isinstance(request, dict):
+                    requested_input = {
+                        "stage_key": active.input.get("stage_key"),
+                        **request,
+                        "version": payload_hash(
+                            {
+                                "output": active_output,
+                                "history_count": len(
+                                    root.constraints.get("model_supplements", {}).get(
+                                        active.input.get("stage_key"), []
+                                    )
+                                ),
+                            }
+                        ),
+                    }
             return {
                 "waiting": waiting,
+                "correction": correction,
+                "requested_input": requested_input,
+                "evidence_corrections": root.constraints.get("evidence_corrections", []),
+                "model_supplements": root.constraints.get("model_supplements", {}),
                 "connector_actions": [
                     {
                         "id": a.id,
@@ -460,7 +616,16 @@ class BusinessWorkflowService:
                 "brief": {
                     key: value
                     for key, value in root.input["brief"].items()
-                    if key in {"position", "boss_brief", "salary_min", "salary_max", "start_date"}
+                    if key
+                    in {
+                        "position",
+                        "boss_brief",
+                        "salary_min",
+                        "salary_max",
+                        "start_date",
+                        "rubric_spec",
+                        "rubric_threshold",
+                    }
                 },
                 "brief_hash": payload_hash(root.input["brief"]),
                 "id": root.id,
@@ -533,7 +698,9 @@ class BusinessWorkflowService:
         report = await self.report(root_id)
         if report["status"] in {"completed", "failed", "canceled", "expired"}:
             return report
-        if report["status"] == "blocked" and report["waiting"]:
+        if report["status"] == "blocked" and (
+            report["waiting"] or report["correction"] or report["requested_input"]
+        ):
             return report
         async with self.db.tenant_session(self.org) as session:
             repo = TaskRepository(session, self.org)
@@ -592,25 +759,23 @@ class BusinessWorkflowService:
                     return await self.report(root_id)
                 stage_brief = brief
                 if stage.kind == "model":
-                    stage_brief = {
-                        k: v
-                        for k, v in brief.items()
-                        if k
-                        not in {
-                            "test_cvs",
-                            "interview_technical",
-                            "interview_hr",
-                            "offer_acceptance",
-                            "onboarding_evidence",
-                            "delivery",
-                        }
-                    }
+                    stage_brief = _model_brief(brief)
                 task.input = {
                     **task.input,
                     "operator_feedback": current_root.input.get("feedback_context", {}),
+                    "requested_input_supplement": list(
+                        (current_root.constraints or {})
+                        .get("model_supplements", {})
+                        .get(stage.key, [])
+                    ),
                     "brief": stage_brief,
                     "prior": copy.deepcopy(prior),
                 }
+                if stage.key == "negotiation":
+                    task.input = {
+                        **task.input,
+                        "negotiation_facts": negotiation_facts(brief, prior),
+                    }
                 evidence_key = (
                     "onboarding_evidence" if stage.key == "onboarding_setup" else stage.key
                 )
@@ -635,6 +800,10 @@ class BusinessWorkflowService:
                         )
                         return await self.report(root_id)
                 elif stage.kind == "model":
+                    if task.status == "waiting_for_input":
+                        # A model stage that asked a question is re-run from
+                        # `assigned`; `execute_task` then moves it to `running`.
+                        await repo.transition(task.id, Transition.RESUME)
                     gateway = None
 
                     def validator(result: dict[str, Any], current: WorkflowStage = stage) -> None:
@@ -649,9 +818,12 @@ class BusinessWorkflowService:
                     reused = None
                     if reuse_source:
                         source_root = await repo.get(reuse_source)
+                        source_brief = source_root.input.get("brief", {})
+                        comparable_source = _model_brief(source_brief)
+                        comparable_current = _model_brief(brief)
                         if source_root.input.get("mode") != mode or payload_hash(
-                            source_root.input.get("brief")
-                        ) != payload_hash(brief):
+                            comparable_source
+                        ) != payload_hash(comparable_current):
                             raise ValueError("Artifact reuse requires identical brief and mode")
                         source = (
                             await session.execute(
@@ -679,6 +851,16 @@ class BusinessWorkflowService:
                                 stage=stage.key,
                                 source_task=source.id,
                                 reason="Future fixture data was exposed",
+                            )
+                            source = None
+                        if source and payload_hash(source.input.get("brief", {})) != payload_hash(
+                            stage_brief
+                        ):
+                            logger.info(
+                                "workflow.artifact_reuse_refused",
+                                stage=stage.key,
+                                source_task=source.id,
+                                reason="Authoritative model brief changed",
                             )
                             source = None
                         gates = {s.key for s in WORKFLOWS[kind] if s.kind == "gate"}
@@ -712,30 +894,75 @@ class BusinessWorkflowService:
                                         candidate.pop(field, None)
                                     for criterion in candidate.get("criteria", []):
                                         criterion.pop("points", None)
-                            validator(reused)
-                            task.constraints = {
-                                **task.constraints,
-                                "reused_artifact_source": source.id,
-                            }
-                            await repo.transition(task.id, Transition.BEGIN_WORK)
-                            await self._complete_mechanical(
-                                session, task, reused, "verified_artifact_reuse"
-                            )
-                            await AuditService(session, self.org).record(
-                                actor=SYSTEM,
-                                action="workflow.artifact.reused",
-                                resource_type="task",
-                                resource_id=task.id,
-                                task_id=task.id,
-                                context={
-                                    "source_task_id": source.id,
-                                    "source_root_id": reuse_source,
-                                    "artifact_hash": payload_hash(reused),
-                                },
-                            )
-                            await session.commit()
-                            prior[stage.key] = reused
-                            continue
+                            try:
+                                validator(reused)
+                                if stage.key == "scoring":
+                                    # Historical free-form notes are not reusable
+                                    # evidence. Refresh them from the revalidated
+                                    # assessment and this campaign's exact sources.
+                                    cvs = {
+                                        row["candidate_id"]: row
+                                        for row in prior["cv_intake"]["cvs"]
+                                    }
+                                    for candidate in reused["candidates"]:
+                                        candidate["criteria"] = compose_cv_assessment_reasons(
+                                            candidate["criteria"],
+                                            cvs[candidate["candidate_id"]]["text"],
+                                            prior["rubric"]["criteria"],
+                                        )
+                                        candidate["strengths"], candidate["gaps"] = (
+                                            cv_assessment_summaries(
+                                                candidate["criteria"],
+                                                cvs[candidate["candidate_id"]]["text"],
+                                                prior["rubric"]["criteria"],
+                                            )
+                                        )
+                            except ValueError as exc:
+                                logger.info(
+                                    "workflow.artifact_reuse_refused",
+                                    stage=stage.key,
+                                    source_task=source.id,
+                                    reason="Revalidation failed: " + str(exc),
+                                )
+                                reused = None
+                            if reused is not None:
+                                task.constraints = {
+                                    **task.constraints,
+                                    "reused_artifact_source": source.id,
+                                    **(
+                                        {"scoring_summary_policy": _SCORING_SUMMARY_POLICY}
+                                        if stage.key == "scoring"
+                                        else {}
+                                    ),
+                                }
+                                await repo.transition(task.id, Transition.BEGIN_WORK)
+                                await self._complete_mechanical(
+                                    session, task, reused, "verified_artifact_reuse"
+                                )
+                                await AuditService(session, self.org).record(
+                                    actor=SYSTEM,
+                                    action="workflow.artifact.reused",
+                                    resource_type="task",
+                                    resource_id=task.id,
+                                    task_id=task.id,
+                                    context={
+                                        "source_task_id": source.id,
+                                        "source_root_id": reuse_source,
+                                        "artifact_hash": payload_hash(reused),
+                                        **(
+                                            {
+                                                "scoring_summary_policy": task.constraints[
+                                                    "scoring_summary_policy"
+                                                ]
+                                            }
+                                            if stage.key == "scoring"
+                                            else {}
+                                        ),
+                                    },
+                                )
+                                await session.commit()
+                                prior[stage.key] = reused
+                                continue
                     if self.runtime_factory:
                         runtime = self.runtime_factory(stage, validator)
                     else:
@@ -804,6 +1031,18 @@ class BusinessWorkflowService:
                     finally:
                         if gateway:
                             await gateway.aclose()
+                    if outcome.status.value == "waiting_for_input":
+                        # The model declared, through the reserved structured
+                        # envelope, that a business fact is missing. That is a
+                        # question, not a failure: keep every artifact, block the
+                        # root and wait for a human answer the next run passes on.
+                        await session.commit()
+                        await self._pause(
+                            root_id,
+                            execution_id,
+                            outcome.summary or "Cần bổ sung thông tin cho bước " + stage.title,
+                        )
+                        return await self.report(root_id)
                     if outcome.status.value != "completed":
                         await session.commit()
                         raise ValueError(
@@ -877,6 +1116,20 @@ class BusinessWorkflowService:
                         or "Chờ CV; hệ thống sẽ kiểm tra lại hộp thư theo mã đợt",
                     )
                     return await self.report(root_id)
+                if output.get("awaiting_correction"):
+                    # A three-way-match discrepancy pauses; it does not terminate.
+                    # The match task waits for corrected evidence and the root
+                    # blocks, so `close` is never canceled by a fixable mismatch.
+                    task.output = output
+                    await repo.transition(task.id, Transition.REQUEST_INPUT)
+                    task.last_error = output.get("reason")
+                    await session.commit()
+                    await self._pause(
+                        root_id,
+                        execution_id,
+                        output.get("reason") or "Cần sửa chứng cứ để đối chiếu ba bên",
+                    )
+                    return await self.report(root_id)
                 if stage.kind != "model":
                     await self._complete_mechanical(session, task, output, stage.kind)
                 await session.commit()
@@ -915,6 +1168,269 @@ class BusinessWorkflowService:
             await ExecutionRepository(session, self.org).finish(
                 execution, status="blocked", summary=reason
             )
+
+    async def _lock_root(self, session: AsyncSession, root_id: str) -> None:
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:org), hashtext(:root))"),
+            {"org": self.org, "root": root_id},
+        )
+
+    async def _stage_task(self, session: AsyncSession, root_id: str, stage_key: str) -> Task | None:
+        return (
+            await session.execute(
+                select(Task).where(
+                    Task.organization_id == self.org,
+                    Task.parent_task_id == root_id,
+                    Task.input["stage_key"].astext == stage_key,
+                )
+            )
+        ).scalar_one_or_none()
+
+    async def _approved_gate_keys(self, session: AsyncSession, root_id: str, kind: str) -> set[str]:
+        key_by_task: dict[str, str] = {}
+        for stage in WORKFLOWS[kind]:
+            if stage.kind != "gate":
+                continue
+            task = await self._stage_task(session, root_id, stage.key)
+            if task is not None:
+                key_by_task[task.id] = stage.key
+        if not key_by_task:
+            return set()
+        rows = (
+            (
+                await session.execute(
+                    select(Approval).where(
+                        Approval.organization_id == self.org,
+                        Approval.task_id.in_(list(key_by_task)),
+                        Approval.status == "approved",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return {key_by_task[a.task_id] for a in rows if a.task_id is not None}
+
+    def _guard_downstream_gates(self, kind: str, stage_key: str, approved_keys: set[str]) -> None:
+        """Refuse a correction that would change an already-approved artifact.
+
+        An approval is bound to the artifact it reviewed (``verify_payload``). A
+        gate that runs *after* the stage being changed would be re-derived from
+        different data, silently invalidating a human decision -- so it is refused
+        and the operator must open a reviewed revision instead.
+        """
+        order = {s.key: i for i, s in enumerate(WORKFLOWS[kind])}
+        downstream = {
+            key for key in approved_keys if order.get(key, -1) > order.get(stage_key, 10**9)
+        }
+        if downstream:
+            raise PreconditionError(
+                "Changing "
+                + stage_key
+                + " would invalidate an approved decision ("
+                + ", ".join(sorted(downstream))
+                + "); create a reviewed revision instead",
+                details={"rule": "APPROVAL_WOULD_BE_INVALIDATED", "stages": sorted(downstream)},
+            )
+
+    async def correct_evidence(
+        self,
+        root_id: str,
+        stage_key: str,
+        evidence: dict[str, Any],
+        reason: str,
+        actor: Actor,
+        *,
+        expected_version: str | None = None,
+    ) -> dict[str, Any]:
+        """Record corrected delivery evidence and prepare an in-place resume.
+
+        The previous version, the actor, the time, the reason and the superseded
+        match result are kept in ``root.constraints["evidence_corrections"]``. The
+        corrected stage output is recomputed in place so the next run's match sees
+        the new evidence; upstream model stages are untouched.
+        """
+        if stage_key != "delivery":
+            raise ValidationError("Only the delivery evidence can be corrected in place")
+        async with self.db.committing_tenant_session(self.org) as session:
+            await self._lock_root(session, root_id)
+            repo = TaskRepository(session, self.org)
+            root = await repo.get(root_id)
+            if root.parent_task_id or root.input.get("business_workflow") != "procurement":
+                raise PreconditionError("Corrections require a procurement workflow root")
+            if root.status in {"completed", "failed", "canceled", "expired"}:
+                raise PreconditionError(
+                    "This workflow is terminal; create a new run for changed inputs"
+                )
+            match_task = await self._stage_task(session, root_id, "three_way_match")
+            if (
+                match_task is None
+                or match_task.status != "waiting_for_input"
+                or not (match_task.output or {}).get("awaiting_correction")
+            ):
+                raise PreconditionError("No three-way-match discrepancy is waiting for correction")
+            current_version = payload_hash(
+                {
+                    "output": match_task.output or {},
+                    "history_count": len(root.constraints.get("evidence_corrections", [])),
+                }
+            )
+            if expected_version is not None and expected_version != current_version:
+                raise PreconditionError("The discrepancy changed; reload before correcting")
+            delivery = await self._stage_task(session, root_id, stage_key)
+            if delivery is None:
+                raise PreconditionError("The delivery stage does not exist for this workflow")
+            self._guard_downstream_gates(
+                "procurement",
+                stage_key,
+                await self._approved_gate_keys(session, root_id, "procurement"),
+            )
+            brief = copy.deepcopy(root.input["brief"])
+            brief[stage_key] = copy.deepcopy(evidence)
+            mode = root.input["mode"]
+            order = {s.key: i for i, s in enumerate(WORKFLOWS["procurement"])}
+            rows = (
+                (
+                    await session.execute(
+                        select(Task).where(
+                            Task.organization_id == self.org,
+                            Task.parent_task_id == root_id,
+                            Task.status == "completed",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            prior = {
+                row.input["stage_key"]: copy.deepcopy(row.output or {})
+                for row in rows
+                if order.get(row.input.get("stage_key", ""), 10**9) < order[stage_key]
+            }
+            stage = next(s for s in WORKFLOWS["procurement"] if s.key == stage_key)
+            new_output = await self._mechanical(root_id, stage, mode, brief, prior)
+            previous_output = copy.deepcopy(delivery.output or {})
+            delivery.output = new_output
+            corrections = list((root.constraints or {}).get("evidence_corrections", []))
+            record = {
+                "stage_key": stage_key,
+                "previous_output": previous_output,
+                "previous_hash": payload_hash(previous_output),
+                "new_hash": payload_hash(new_output),
+                "evidence_hash": payload_hash(evidence),
+                "superseded_match_hash": payload_hash(match_task.output or {}),
+                "superseded_match": copy.deepcopy(match_task.output or {}),
+                "reason": reason,
+                "actor": actor.id,
+                "actor_kind": str(getattr(actor.kind, "value", actor.kind)),
+                "at": utcnow().isoformat(),
+            }
+            corrections.append(record)
+            root.constraints = {**(root.constraints or {}), "evidence_corrections": corrections}
+            root.input = {**root.input, "brief": brief}
+            await AuditService(session, self.org).record(
+                actor=actor,
+                action="workflow.evidence.corrected",
+                resource_type="task",
+                resource_id=delivery.id,
+                task_id=delivery.id,
+                context={
+                    "root": root_id,
+                    "stage_key": stage_key,
+                    "previous_hash": record["previous_hash"],
+                    "new_hash": record["new_hash"],
+                    "reason": reason,
+                },
+            )
+            await repo.transition(match_task.id, Transition.RESUME)
+            await session.commit()
+        return {
+            "id": root_id,
+            "stage_key": stage_key,
+            "recorded": True,
+            "correction_index": len(corrections) - 1,
+            "previous_hash": record["previous_hash"],
+            "new_hash": record["new_hash"],
+            "continuation_requested": True,
+        }
+
+    async def supply_input(
+        self,
+        root_id: str,
+        stage_key: str,
+        answer: str,
+        reason: str,
+        actor: Actor,
+        *,
+        expected_version: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a human answer to a model stage's structured input request."""
+        async with self.db.committing_tenant_session(self.org) as session:
+            await self._lock_root(session, root_id)
+            repo = TaskRepository(session, self.org)
+            root = await repo.get(root_id)
+            if root.parent_task_id or not root.input.get("business_workflow"):
+                raise PreconditionError("Supplements require a business workflow root")
+            if root.status in {"completed", "failed", "canceled", "expired"}:
+                raise PreconditionError(
+                    "This workflow is terminal; create a new run for changed inputs"
+                )
+            kind = root.input["business_workflow"]
+            stage_task = await self._stage_task(session, root_id, stage_key)
+            if (
+                stage_task is None
+                or stage_task.status != "waiting_for_input"
+                or not isinstance((stage_task.output or {}).get("request_input"), dict)
+            ):
+                raise PreconditionError("This stage is not waiting for a business answer")
+            current_version = payload_hash(
+                {
+                    "output": stage_task.output or {},
+                    "history_count": len(
+                        root.constraints.get("model_supplements", {}).get(stage_key, [])
+                    ),
+                }
+            )
+            if expected_version is not None and expected_version != current_version:
+                raise PreconditionError("The question changed; reload before answering")
+            self._guard_downstream_gates(
+                kind, stage_key, await self._approved_gate_keys(session, root_id, kind)
+            )
+            supplements = dict((root.constraints or {}).get("model_supplements", {}))
+            entries = list(supplements.get(stage_key, []))
+            entries.append(
+                {
+                    "answer": answer,
+                    "reason": reason,
+                    "question": (stage_task.output or {}).get("request_input", {}).get("question"),
+                    "actor": actor.id,
+                    "actor_kind": str(getattr(actor.kind, "value", actor.kind)),
+                    "at": utcnow().isoformat(),
+                }
+            )
+            supplements[stage_key] = entries
+            root.constraints = {**(root.constraints or {}), "model_supplements": supplements}
+            await AuditService(session, self.org).record(
+                actor=actor,
+                action="workflow.input.supplied",
+                resource_type="task",
+                resource_id=stage_task.id,
+                task_id=stage_task.id,
+                context={
+                    "root": root_id,
+                    "stage_key": stage_key,
+                    "answer_hash": payload_hash(answer),
+                },
+            )
+            await repo.transition(stage_task.id, Transition.RESUME)
+            await session.commit()
+        return {
+            "id": root_id,
+            "stage_key": stage_key,
+            "recorded": True,
+            "supplement_index": len(entries) - 1,
+            "continuation_requested": True,
+        }
 
     async def _gate(
         self,
@@ -1185,8 +1701,10 @@ class BusinessWorkflowService:
             workspace.mkdir(mode=0o700, exist_ok=True)
             induction = workspace / "safety-induction.md"
             induction.write_text(
-                "Sandbox MEP induction: isolation; permit-to-work; working at height; "
-                "emergency contacts.\nSynthetic participant acknowledgement is a test fixture, "
+                "Sandbox onboarding for " + brief["position"] + ": review the approved role, "
+                "applicable workplace safety and emergency contacts. "
+                "Role-specific training follows the approved onboarding plan.\n"
+                "Synthetic participant acknowledgement is a test fixture, "
                 "not real attendance.",
                 encoding="utf-8",
             )
@@ -1198,15 +1716,16 @@ class BusinessWorkflowService:
                 "hr_documents": prior["offer"],
                 "safety_induction": {
                     "material": (
-                        "Isolation, permit-to-work, working-at-height and emergency contact ind"
-                        "uction in the synthetic sandbox"
+                        "Applicable workplace safety and emergency contacts for "
+                        + brief["position"]
+                        + "; synthetic sandbox only, not verified real attendance"
                     ),
                     "acknowledgement": "fixture:day-one-safety-ack",
                 },
                 "role_briefing": prior["jd"],
                 "access_verified": {
-                    "account": "sandbox-mep-" + candidate[:12],
-                    "scope": "staging MEP training workspace only",
+                    "account": "sandbox-role-" + candidate[:12],
+                    "scope": "synthetic training workspace for " + brief["position"],
                     "production_access": False,
                     "workspace_read_write_verified": True,
                     "workspace_id": root + ":" + candidate,
@@ -1296,18 +1815,37 @@ class BusinessWorkflowService:
                 raise ValueError("Real delivery evidence cannot carry fixture references")
             return {**source, "grn": grn_lines, "invoice": invoice_lines, "synthetic": False}
         if stage.kind == "match":
-            total = validate_match(
+            report = match_report(
                 prior["po"]["lines"], prior["delivery"]["grn"], prior["delivery"]["invoice"]
             )
-            return {
-                "matched": True,
-                "total_vnd": total,
-                "line_count": len(prior["po"]["lines"]),
+            snapshot = {
+                "line_count": report["line_count"],
                 "po_hash": payload_hash(prior["po"]),
                 "grn_hash": payload_hash(prior["delivery"]["grn"]),
                 "invoice_hash": payload_hash(prior["delivery"]["invoice"]),
                 "payment_executed": False,
                 "synthetic": mode == "simulation" or synthetic_run,
+            }
+            if not report["matched"]:
+                # A discrepancy is a reviewable state, not a failure: the invoice
+                # can be corrected and the workflow resumed in place. The engine
+                # turns `awaiting_correction` into a waiting stage + blocked root.
+                return {
+                    **snapshot,
+                    "matched": False,
+                    "awaiting_correction": True,
+                    "conclusion": "not_matched",
+                    "reason": report["reason"],
+                    "discrepancies": report["discrepancies"],
+                    "coverage": report["coverage"],
+                    "total_vnd": None,
+                }
+            return {
+                **snapshot,
+                "matched": True,
+                "awaiting_correction": False,
+                "conclusion": "matched",
+                "total_vnd": report["total_vnd"],
             }
         if stage.kind == "close":
             required = [

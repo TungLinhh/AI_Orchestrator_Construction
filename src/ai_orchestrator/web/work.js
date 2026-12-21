@@ -1130,6 +1130,16 @@ function watchGive() {
 
 /** One status banner for the open task. The failure reason used to live only in a list
     truncation and a button tooltip; here it is the first thing on the screen. */
+function rfqFormHTML(output) {
+  const labels = {"supplier": "Nhà cung cấp", "unit_price_vnd_before_vat": "Đơn giá trước VAT (VND)", "goods_total_vnd_before_vat": "Thành tiền hàng trước VAT (VND)", "goods_vat_rate": "Thuế suất VAT hàng hóa", "goods_vat_vnd": "Tiền VAT hàng hóa (VND)", "freight_assembly_vnd_before_vat": "Vận chuyển/lắp ráp trước VAT (VND)", "freight_assembly_vat_rate": "Thuế suất VAT vận chuyển/lắp ráp", "freight_assembly_vat_vnd": "Tiền VAT vận chuyển/lắp ráp (VND)", "grand_total_vnd": "Tổng thanh toán (VND)", "delivery_date": "Ngày giao hàng", "warranty": "Bảo hành", "payment_terms": "Điều khoản thanh toán", "technical_deviations": "Sai khác kỹ thuật", "quotation_expiry_date": "Ngày hết hiệu lực báo giá"};
+  const specifications = {"back": "Lưng ghế", "armrests": "Tay vịn", "minimum_load_kg": "Tải trọng tối thiểu (kg)", "minimum_warranty_months": "Bảo hành tối thiểu (tháng)", "assembly": "Lắp ráp"};
+  const form = output?.quotation_form;
+  const exactKeys = (value, expected) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === expected.length && expected.every(key => Object.hasOwn(value, key));
+  if (typeof output?.rfq_email !== "string" || !exactKeys(form, ["item", "quantity", "specifications", "response_fields"]) || typeof form.item !== "string" || !Number.isInteger(form.quantity) || !exactKeys(form.specifications, Object.keys(specifications)) || !exactKeys(form.response_fields, Object.keys(labels)) || !Object.values(form.specifications).every(value => ["string", "number"].includes(typeof value)) || !Object.values(form.response_fields).every(value => typeof value === "string")) return "";
+  const row = (label, value) => `<tr><th scope="row">${esc(label)}</th><td>${esc(String(value))}</td></tr>`;
+  return `<section class="rfq-form"><h3>Biểu mẫu nhà cung cấp điền</h3><p>Bản nháp. Các ô trả lời trống được giữ nguyên để nhà cung cấp điền.</p><table><thead><tr><th>Yêu cầu</th><th>Dữ liệu đã lưu</th></tr></thead><tbody>${row("Tên hàng", form.item)}${row("Số lượng", form.quantity)}${Object.entries(specifications).map(([key, label]) => row(label, form.specifications[key])).join("")}</tbody></table><table><thead><tr><th>Nội dung báo giá</th><th>Nhà cung cấp trả lời</th></tr></thead><tbody>${Object.entries(labels).map(([key, label]) => row(label, form.response_fields[key])).join("")}</tbody></table><details><summary>Dữ liệu biểu mẫu gốc đã lưu (JSON)</summary><pre>${esc(JSON.stringify(form, null, 2))}</pre></details></section>`;
+}
+
 function renderAnswer(t) {
   /* The task's own answer, read as sentences rather than as key names. `output` is a
      `{"verdicts": "...", "reason": "..."}` map a boss cannot act on; each value is
@@ -1152,8 +1162,13 @@ function renderAnswer(t) {
     copy.after(download);
   }
   if (download) {
-    download.textContent = UI.L("Download answer", "Tải câu trả lời");
-    download.hidden = t.status !== "completed" || !keys.length;
+    const draftDownload = ["waiting_for_approval", "needs_changes"].includes(t.status)
+      && ["hr-interview-facts/v1", "hr-onboarding-facts/v1", "procurement-quotes-facts/v1"]
+        .includes(t.source_facts_schema || t.input?.source_facts?.schema);
+    download.textContent = draftDownload
+      ? UI.L("Download draft", "Tải bản nháp")
+      : UI.L("Download answer", "Tải câu trả lời");
+    download.hidden = (t.status !== "completed" && !draftDownload) || !keys.length;
     download.onclick = async () => {
       try {
         const response = await fetch(API + `/tasks/${encodeURIComponent(t.id)}/answer/download`, {headers: authHeaders()});
@@ -1201,7 +1216,7 @@ function renderAnswer(t) {
   answerTexts = keys.map((k) => plain(out[k]));
   setHTML(
     "taskAnswer",
-    `<dl class="answer">` +
+    rfqFormHTML(out) + `<dl class="answer">` +
       keys
         .map(
           (k, i) => `
@@ -1242,6 +1257,7 @@ function renderBanner(t, s) {
     : simulated ? UI.L("The recorded output is simulated. Review the results and steps before relying on it.","Đầu ra được ghi là mô phỏng. Xem kết quả và các bước trước khi sử dụng.")
     : t.status==="completed" ? tr("task.finished_steps","Finished. The steps say what each hand did.")
     : t.status==="waiting_for_approval" ? tr("task.waiting","Waiting for a human decision. Open Decisions to read the draft.")
+    : t.status==="needs_changes" ? (t.input?.changes_requested?.note ? String(t.input.changes_requested.note) : tr("task.needs_changes","A reviewer requested changes. Edit the source facts and create a new revision; the old draft stays unchanged."))
     : t.status==="waiting_for_input" ? (t.last_error || tr("task.need_input","Waiting for your input. Read the reason below to see what is needed next."))
     : s.in_flight ? tr("task.inflight","Work is in flight; this page follows its status.")
     : tr("task.idle","Ready to start when an owner is assigned.");
@@ -1667,6 +1683,7 @@ async function renderOneTask(id) {
     if (parseHash().arg === t.id) toast(error.message, true);
   });
   renderAnswer(t);
+  window.SourceFactsUI?.task(t.id);
   renderSteps(d);
 
   /* The tree, parents before children, so the first row is the thing that was asked for
@@ -1794,6 +1811,7 @@ async function renderOneTask(id) {
       "expired",
       "blocked",
       "waiting_for_approval",
+      "needs_changes",
     ].includes(t.status)
   )
     watchRun(t.id);

@@ -14,6 +14,7 @@ from ai_orchestrator.audit.service import AuditService
 from ai_orchestrator.domain.business_workflow import WORKFLOWS
 from ai_orchestrator.domain.contracts import Actor
 from ai_orchestrator.domain.errors import PreconditionError, ValidationError
+from ai_orchestrator.domain.procurement_intake import ProcurementIntake
 from ai_orchestrator.domain.state_machines import Transition
 from ai_orchestrator.domain.workflow_revision import HiringBrief, brief_diff
 from ai_orchestrator.persistence.models import Task
@@ -26,19 +27,28 @@ class WorkflowRevisions:
         self.tasks = TaskRepository(session, org)
 
     async def propose(
-        self, root_id: str, brief: HiringBrief, expected_hash: str, reason: str, actor: Actor
+        self,
+        root_id: str,
+        brief: HiringBrief | ProcurementIntake,
+        expected_hash: str,
+        reason: str,
+        actor: Actor,
     ) -> dict[str, Any]:
         root = await self.tasks.get(root_id)
-        if root.parent_task_id or root.input.get("business_workflow") != "mep_hiring":
-            raise ValidationError("Structured hiring revision requires a hiring campaign")
+        kind = root.input.get("business_workflow")
+        if root.parent_task_id or kind not in {"mep_hiring", "procurement"}:
+            raise ValidationError("Structured revision requires a hiring or procurement campaign")
+        if (kind == "mep_hiring") != isinstance(brief, HiringBrief):
+            raise ValidationError("Revision brief must match the source workflow kind")
         if payload_hash(root.input["brief"]) != expected_hash:
             raise PreconditionError("The source brief changed; reload before proposing a revision")
-        changes = brief.model_dump(mode="json")
+        changes = brief.model_dump(mode="json", exclude_none=True)
         diff = brief_diff(root.input["brief"], changes)
         if not diff:
             raise ValidationError("Change at least one brief field")
         snapshot = {
             "source_root": root_id,
+            "workflow_kind": kind,
             "source_hash": expected_hash,
             "mode": root.input["mode"],
             "brief": changes,
@@ -46,14 +56,21 @@ class WorkflowRevisions:
             "diff": diff,
             "affected_stages": [
                 stage.key
-                for stage in WORKFLOWS["mep_hiring"]
+                for stage in WORKFLOWS[kind]
                 if not stage.simulation_only or root.input["mode"] == "simulation"
             ],
-            "source_policy": "Fresh campaign; new interviews, acceptance and onboarding evidence",
+            "source_policy": (
+                "Fresh campaign; new interviews, acceptance and onboarding evidence"
+                if kind == "mep_hiring"
+                else (
+                    "Fresh campaign; all supplier reviews, purchase approvals "
+                    "and delivery evidence must be renewed"
+                )
+            ),
             "permission_policy": "Same mode and human gates; source campaign remains unchanged",
         }
         draft = await self.tasks.create(
-            title="Review recruitment revision: " + root.title,
+            title="Review workflow revision: " + root.title,
             goal=reason,
             task_type="analysis",
             owner_agent_id=root.owner_agent_id,
@@ -114,6 +131,9 @@ class WorkflowRevisions:
         source = await self.tasks.get(snapshot["source_root"])
         if payload_hash(source.input["brief"]) != snapshot["source_hash"]:
             raise PreconditionError("Source evidence changed since revision review")
+        kind = snapshot.get("workflow_kind", "mep_hiring")
+        if source.input.get("business_workflow") != kind:
+            raise PreconditionError("Source workflow kind changed since revision review")
         # Fresh inputs and gates. Interview/acceptance/onboarding evidence is never inherited.
         brief = {
             k: copy.deepcopy(v)
@@ -126,15 +146,28 @@ class WorkflowRevisions:
                 "onboarding_evidence",
             }
         }
-        brief.update(snapshot["brief"])
-        root_id = await create_workflow(
-            self.session, self.org, "mep_hiring", snapshot["mode"], brief
-        )
+        if kind == "procurement":
+            # A full validated intake replaces the old brief. Never inherit delivery,
+            # supplier decisions or approval receipts from the source campaign.
+            brief = ProcurementIntake.model_validate(snapshot["brief"]).model_dump(mode="json")
+        else:
+            brief.update(snapshot["brief"])
+        root_id = await create_workflow(self.session, self.org, kind, snapshot["mode"], brief)
         replacement = await self.tasks.get(root_id)
         replacement.input = {
             **replacement.input,
             "revision_of": source.id,
             "revision_approval_id": approval.id,
+            "revision_source_hash": snapshot["source_hash"],
+            **{
+                key: copy.deepcopy(source.input[key])
+                for key in (
+                    "physical_call_cap",
+                    "physical_call_campaign",
+                    "physical_campaign_call_cap",
+                )
+                if key in source.input
+            },
         }
         draft.output = {**snapshot, "destination_root": root_id}
         await self.tasks.transition(draft.id, Transition.APPROVAL_GRANTED)

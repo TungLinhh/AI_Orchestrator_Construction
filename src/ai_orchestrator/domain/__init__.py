@@ -6,6 +6,14 @@ database. That constraint is what makes the platform's core testable without a
 fixture, and it is enforced by `tests/unit/test_domain_purity.py`.
 """
 
+from ai_orchestrator.domain.accounting import (
+    AccountingPolicy,
+    AccountingStatus,
+    Reservation,
+    UsageAccounting,
+    classify_usage,
+    reservation_for_request,
+)
 from ai_orchestrator.domain.authority import (
     SUBAGENT_FLOOR_PROFILE,
     Action,
@@ -155,6 +163,8 @@ __all__ = [
     "SUBAGENT_FLOOR_PROFILE",
     "A2AAgentId",
     "A2AEndpointId",
+    "AccountingPolicy",
+    "AccountingStatus",
     "Action",
     "ActionProposal",
     "Actor",
@@ -236,6 +246,7 @@ __all__ = [
     "PolicySet",
     "PolicyVersionId",
     "PreconditionError",
+    "Reservation",
     "Resource",
     "RiskLevel",
     "RoleId",
@@ -262,6 +273,7 @@ __all__ = [
     "ToolUnavailable",
     "ToolVersionId",
     "Transition",
+    "UsageAccounting",
     "UserId",
     "ValidationError",
     "WorkflowTimeout",
@@ -270,6 +282,7 @@ __all__ = [
     "authorize_delegation",
     "can_transition_task",
     "classify",
+    "classify_usage",
     "default_policy_set",
     "enforce_authority",
     "evaluate_authority",
@@ -281,6 +294,7 @@ __all__ = [
     "next_delegation_status",
     "next_task_status",
     "require_separate_approver",
+    "reservation_for_request",
     "should_retry",
     "task_fingerprint",
 ]

@@ -30,14 +30,27 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any
 
-from ai_orchestrator.domain.budget import ModelPricing, Money, TokenUsage
+from ai_orchestrator.domain.accounting import (
+    AccountingPolicy,
+    AccountingStatus,
+    Reservation,
+    UsageAccounting,
+    reservation_for_request,
+)
+from ai_orchestrator.domain.admission import (
+    Admission,
+    AdmissionLedger,
+    UnknownReservation,
+)
+from ai_orchestrator.domain.budget import ZERO, BudgetState, ModelPricing, Money, TokenUsage
 from ai_orchestrator.domain.enums import DataClassification, classification_exceeds
 from ai_orchestrator.domain.errors import (
+    BudgetExceeded,
     ExternalServiceError,
     ModelRateLimited,
     ModelUnavailable,
@@ -231,6 +244,28 @@ class ModelRequest:
     # A bounded stage can reject a candidate whose artifact fails its contract.
     excluded_candidates: frozenset[str] = frozenset()
     estimated_input_tokens: int = 0
+    #: A declared *upper bound* on input tokens for this call. Used only to size
+    #: the pre-call reservation. An estimate is not a bound; when this is unset
+    #: the reservation falls back to the candidate's context window, which is a
+    #: true upper bound rather than a guess.
+    input_token_upper_bound: int | None = None
+    #: Optional in-memory reservation ledger. When supplied, the gateway holds a
+    #: conservative reservation before every physical submission (including
+    #: retries and fallbacks) and settles it only on verified usage — never on a
+    #: timeout, a cancellation, or a usage object that contradicts itself.
+    budget: BudgetState | None = None
+    #: Called by a provider adapter immediately before **each** physical
+    #: submission, retries included. It reserves the call's conservative hold
+    #: and raises `BudgetExceeded` when the hold cannot be afforded, so the POST
+    #: never leaves the process. A provider that makes no physical submission
+    #: (a local/test adapter) may ignore it. When unset, no admission is done.
+    #: The returned `Admission` names the submission, so the successful attempt's
+    #: hold -- and only that one -- can be settled.
+    admit: Callable[[ModelCandidate], Awaitable[Admission]] | None = None
+    #: When supplied, holds and settlements are durable: `admit` writes a reserve
+    #: row and commits before the POST, and a settlement commits against exactly
+    #: that submission. When unset, the in-memory `budget` path is used.
+    admission_ledger: AdmissionLedger | None = None
     remaining_budget_usd: Money | None = None
     trace_id: str | None = None
     task_id: str | None = None
@@ -293,18 +328,56 @@ class ModelResponse:
     parsed: Any = None
     usage: TokenUsage = field(default_factory=TokenUsage)
     cost_usd: Money = field(default_factory=lambda: Money("0"))
+    #: The arithmetic cost of the verified counts under the candidate's price
+    #: list. Distinct from `cost_usd` when the provider reported its own bill, so
+    #: `model_usage` can record a measured cost and an estimate separately.
+    estimated_cost_usd: Money | None = None
     model_used: str = ""
     provider: str = ""
     latency_ms: int = 0
     decision: RoutingDecision | None = None
     finish_reason: str = ""
-    raw_usage: dict[str, Any] = field(default_factory=dict)
+    raw_usage: Any = field(default_factory=dict)
+    #: The independent verdict on the provider's usage object. `usage` above is
+    #: a best-effort figure for display; this is the one accounting trusts.
+    #: When it is not `VERIFIED`, `verified_usage` is None and `cost_usd` may not
+    #: be trusted — the caller must not fabricate a total from it.
+    accounting: UsageAccounting | None = None
+    #: Whether `usage`/`cost_usd` came from a measurement the platform can trust
+    #: without a verdict. Only a provider whose counts are known by construction
+    #: (the scripted/deterministic adapter) may set this. A real adapter that
+    #: produced no verdict is *not* trusted: its usage stays unaccounted.
+    usage_is_measured: bool = False
+    #: The physical submission this response came from, when admission is active.
+    admission: Admission | None = None
     rejected_responses: list[ModelResponse] = field(default_factory=list)
     validation_error: str | None = None
 
     @property
     def total_tokens(self) -> int:
         return self.usage.total
+
+    @property
+    def verified_usage(self) -> TokenUsage | None:
+        return self.accounting.verified_usage if self.accounting else None
+
+    @property
+    def accounting_status(self) -> AccountingStatus:
+        return self.accounting.status if self.accounting else AccountingStatus.UNKNOWN
+
+    def install_accounting(self, accounting: UsageAccounting) -> None:
+        """Attach a usage verdict and keep `usage`/`cost_usd` honest about it.
+
+        On a verified object the best-effort figure *is* the verified one. On a
+        quarantined or unknown object the display figure is emptied rather than
+        left holding numbers the provider contradicted, and the cost is zeroed
+        for display only — `accounting.reported_cost_usd` stays None, so nothing
+        downstream can read a fabricated zero as a real charge.
+        """
+        self.accounting = accounting
+        self.raw_usage = accounting.raw_usage
+        self.usage = accounting.verified_usage or TokenUsage()
+        self.cost_usd = accounting.reported_cost_usd or Money("0")
 
 
 class GatewayUnavailable(ModelUnavailable):
@@ -484,9 +557,47 @@ class ModelGateway:
                 continue
 
             usage_estimate, cost_estimate = estimate_request_cost(request, candidate)
+            #: Holds created by the adapter's per-submission `admit` callback.
+            #: One entry per physical POST, so a retry cannot reuse the primary's
+            #: reservation and a failed attempt keeps its own hold.
+            reservations: list[Reservation] = []
+            admissions: list[Admission] = []
+
+            async def _admit(
+                admitted: ModelCandidate,
+                *,
+                _request: ModelRequest = request,
+                _reservations: list[Reservation] = reservations,
+                _admissions: list[Admission] = admissions,
+            ) -> Admission:
+                ledger = _request.admission_ledger
+                if ledger is not None:
+                    admission = await ledger.admit(candidate=admitted, request=_request)
+                    _admissions.append(admission)
+                    # Mirror the durable hold in the in-memory state the runtime
+                    # already knows about, so `budget_state` and the console do
+                    # not disagree with the ledger while the run is in flight.
+                    if _request.budget is not None:
+                        _request.budget.reserve(
+                            tokens=admission.reservation.tokens,
+                            cost_usd=admission.reservation.cost_usd,
+                        )
+                    return admission
+                budget = _request.budget
+                assert budget is not None  # only installed when a budget exists
+                hold = reservation_for_request(_request, admitted)
+                budget.check(est_tokens=hold.tokens, est_cost_usd=hold.cost_usd)
+                budget.reserve(tokens=hold.tokens, cost_usd=hold.cost_usd)
+                _reservations.append(hold)
+                return Admission(submission_id="", reservation=hold)
+
             if (
-                request.remaining_budget_usd is not None
-                and cost_estimate > request.remaining_budget_usd - spent
+                request.budget is None
+                and request.admission_ledger is None
+                and (
+                    request.remaining_budget_usd is not None
+                    and cost_estimate > request.remaining_budget_usd - spent
+                )
             ):
                 # Refusing is better than calling and discovering afterwards that
                 # the org is over budget.
@@ -515,7 +626,15 @@ class ModelGateway:
                 retries = max(0, profile.max_retries)
                 if request.max_provider_retries is not None:
                     retries = min(retries, max(0, request.max_provider_retries))
-                bounded = replace(request, max_provider_retries=retries)
+                bounded = replace(
+                    request,
+                    max_provider_retries=retries,
+                    admit=(
+                        _admit
+                        if request.budget is not None or request.admission_ledger is not None
+                        else None
+                    ),
+                )
                 candidate_started = time.monotonic()
                 async with asyncio.timeout(profile.max_latency_ms / 1000):
                     response = await provider.complete(candidate, bounded)
@@ -529,7 +648,15 @@ class ModelGateway:
                     candidate.key(),
                     elapsed_ms,
                 )
+                # Every hold taken by an in-flight submission stays held: a
+                # cancelled request may already have been billed.
                 raise
+            except BudgetExceeded as exc:
+                # The reservation could not be afforded. The POST never left the
+                # process; fall over to the next candidate.
+                errors.append(f"{candidate.key()}: {exc.message}")
+                primary_error = primary_error or exc
+                continue
             except TimeoutError as exc:
                 errors.append(f"{candidate.key()}: candidate deadline exceeded")
                 primary_error = primary_error or exc
@@ -546,15 +673,36 @@ class ModelGateway:
             response.decision = decision
             response.model_used = response.model_used or candidate.model
             response.provider = candidate.provider
+            if response.admission is None and admissions:
+                # A provider that did not attach its admission still had one
+                # taken; the successful attempt is the last one.
+                response.admission = admissions[-1]
             if response.finish_reason in {"refused", "content_filter"}:
+                # A refusal is a real submission and may have been billed, so the
+                # reservation is retained rather than released. Record that as a
+                # durable retain row when a ledger is in use; leaving it as a bare
+                # reserve would make a known refusal indistinguishable from a
+                # lost settlement at reconciliation time.
                 response.validation_error = "Provider refused the request"
+                if request.admission_ledger is not None and response.admission is not None:
+                    await request.admission_ledger.retain(
+                        admission=response.admission,
+                        reason="provider refused the request; hold retained",
+                    )
                 raise GatewayPolicyDenied((*rejected_responses, response))
+            settlement = await self._settle(
+                request,
+                response,
+                candidate,
+                response.admission,
+                reservations[-1] if reservations else None,
+            )
             if not request.caller_validates_output:
                 finding = _completion_failure(response, request)
                 if finding:
                     response.validation_error = finding
                     rejected_responses.append(response)
-                    spent += response.cost_usd
+                    spent += settlement
                     errors.append(f"{candidate.key()}: {finding}")
                     continue
             response.rejected_responses = rejected_responses
@@ -577,6 +725,184 @@ class ModelGateway:
             cause=primary_error,
             responses=tuple(rejected_responses),
         )
+
+    async def _settle(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        candidate: ModelCandidate,
+        admission: Admission | None,
+        reservation: Reservation | None,
+    ) -> Money:
+        """Settle this submission from the provider's verdict, or retain it.
+
+        Returns the cost committed, so the candidate loop can keep the legacy
+        in-`complete` `spent` accumulator working when no budget is supplied. A
+        response whose usage is not `VERIFIED` settles nothing: the reservation
+        stays held and can only be released by an explicit audited settlement,
+        never by this function.
+        """
+        ledger = request.admission_ledger
+        if ledger is not None:
+            return await self._settle_durable(
+                ledger, request, response, candidate, admission, reservation
+            )
+
+        budget = request.budget
+        if budget is None:
+            return response.cost_usd
+
+        def _settle_hold(usage: TokenUsage, cost: Money) -> None:
+            assert reservation is not None
+            overshoot = budget.settle(
+                reserved_tokens=reservation.tokens,
+                reserved_cost_usd=reservation.cost_usd,
+                usage=usage,
+                cost=cost,
+            )
+            if overshoot.exceeded:
+                # The actual exceeded the hold. The spend is committed in full;
+                # the overshoot is reported so a too-low reservation basis is
+                # visible rather than silently absorbed.
+                logger.warning(
+                    "model reservation overshoot for %s: tokens=%s cost=%s",
+                    candidate.key(),
+                    overshoot.tokens,
+                    overshoot.cost_usd,
+                )
+
+        accounting = response.accounting
+        if accounting is None:
+            policy = AccountingPolicy.for_status(
+                AccountingStatus.VERIFIED
+                if response.usage_is_measured
+                else AccountingStatus.UNKNOWN
+            )
+            if not policy.settles_automatically:
+                # No verdict and no explicit trust. A real adapter that produced
+                # no accounting is unaccounted, not free: keep any hold and
+                # commit nothing rather than inventing a measured zero.
+                return Money("0")
+            # A provider whose counts are known by construction (the scripted
+            # adapter) is trusted as before.
+            if reservation is None:
+                budget.commit(response.usage, response.cost_usd)
+            else:
+                _settle_hold(response.usage, response.cost_usd)
+            return response.cost_usd
+        policy = AccountingPolicy.for_status(accounting.status)
+        if not policy.settles_automatically:
+            return Money("0")
+        usage = accounting.billable_usage()
+        if usage is None:
+            return Money("0")
+        cost = accounting.reported_cost_usd
+        if cost is None:
+            cost = candidate.pricing.cost_of(usage)
+        # Keep the recorded cost and the settled cost the same number. A verified
+        # report that omitted a billing cost is priced from the candidate's list;
+        # leaving `response.cost_usd` at 0 would make the usage ledger disagree
+        # with the budget it just debited.
+        response.cost_usd = cost
+        response.estimated_cost_usd = candidate.pricing.cost_of(usage)
+        if reservation is None:
+            budget.commit(usage, cost)
+        else:
+            _settle_hold(usage, cost)
+        return cost
+
+    async def _settle_durable(
+        self,
+        ledger: AdmissionLedger,
+        request: ModelRequest,
+        response: ModelResponse,
+        candidate: ModelCandidate,
+        admission: Admission | None,
+        reservation: Reservation | None,
+    ) -> Money:
+        """Settle exactly one submission against the durable ledger.
+
+        Only the successful physical attempt carries an admission, so a retry's
+        failed hold is never settled by the retry that follows it.
+        """
+        if admission is None:
+            logger.warning(
+                "durable settlement skipped for %s: no admission accompanied the response",
+                candidate.key(),
+            )
+            return Money("0")
+
+        accounting = response.accounting
+        if accounting is None:
+            policy = AccountingPolicy.for_status(
+                AccountingStatus.VERIFIED
+                if response.usage_is_measured
+                else AccountingStatus.UNKNOWN
+            )
+            if not policy.settles_automatically:
+                await ledger.retain(
+                    admission=admission,
+                    reason="provider usage has no verdict; hold retained",
+                )
+                return Money("0")
+            usage: TokenUsage | None = response.usage
+            cost: Money = response.cost_usd
+            status = AccountingStatus.VERIFIED.value
+        else:
+            policy = AccountingPolicy.for_status(accounting.status)
+            usage = accounting.billable_usage() if policy.settles_automatically else None
+            if usage is None:
+                await ledger.retain(
+                    admission=admission,
+                    reason=f"provider usage is {accounting.status.value}; hold retained",
+                )
+                return Money("0")
+            status = accounting.status.value
+            reported_cost = accounting.reported_cost_usd
+            cost = reported_cost if reported_cost is not None else candidate.pricing.cost_of(usage)
+            # Same number on the response and in the ledger. See `_settle`.
+            response.cost_usd = cost
+            response.estimated_cost_usd = candidate.pricing.cost_of(usage)
+
+        try:
+            result = await ledger.settle(
+                admission=admission,
+                usage=usage,
+                cost=cost,
+                accounting_status=status,
+            )
+        except UnknownReservation:
+            # A stale or out-of-order settlement must not debit or release
+            # another call's hold. Report it and leave the ledger untouched.
+            logger.warning(
+                "durable settlement found no reservation for submission %s (%s)",
+                admission.submission_id,
+                candidate.key(),
+            )
+            return Money("0")
+
+        assert usage is not None
+        # The durable row is the authority, but the in-memory `budget_state`
+        # mirrors every admission so the runtime and the console can read it
+        # during the run. Settle the same reservation here exactly once;
+        # otherwise the mirror keeps counting a hold that the ledger has already
+        # committed and the two disagree for the rest of the execution.
+        if request.budget is not None:
+            request.budget.settle(
+                reserved_tokens=admission.reservation.tokens,
+                reserved_cost_usd=admission.reservation.cost_usd,
+                usage=usage,
+                cost=cost,
+            )
+
+        if result.overshoot_tokens > 0 or result.overshoot_cost_usd > ZERO:
+            logger.warning(
+                "model reservation overshoot for %s: tokens=%s cost=%s (committed in full)",
+                candidate.key(),
+                result.overshoot_tokens,
+                result.overshoot_cost_usd,
+            )
+        return result.committed_cost_usd
 
     def _select_candidates(
         self, profile: ModelProfile, request: ModelRequest

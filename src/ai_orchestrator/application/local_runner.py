@@ -188,6 +188,15 @@ async def start(
     # executor then re-read its own result and returned in a second -- so the API claimed
     # to have started 67,000 tokens of work and did nothing. A handle that says "started"
     # must mean work began.
+    if task["status"] == "needs_changes":
+        return RunHandle(
+            task_id=task_id,
+            agent_id=str(agent_id or task["owner_agent_id"] or ""),
+            started=False,
+            reason="a reviewer requested changes. Edit the source facts and create a new "
+            "revision; re-running the old draft would spend tokens without addressing the "
+            "review",
+        )
     if task["status"] in ("completed", "failed", "canceled", "expired", "blocked"):
         return RunHandle(
             task_id=task_id,

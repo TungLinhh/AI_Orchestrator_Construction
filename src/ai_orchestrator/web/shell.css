@@ -276,3 +276,6 @@
     }
   }
 }
+
+/* Execution mode stays visible outside route-specific run forms. */
+#executionMode { flex-shrink:0; white-space:nowrap; font-size:11px; }

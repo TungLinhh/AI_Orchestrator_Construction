@@ -1,6 +1,8 @@
 {
   "synthetic": true,
-  "boss_brief": "Chuẩn bị đủ vật tư và NCC cho gói thử độc lập; chưa phát hành PO thật. Duyệt chất lượng và DOA mô phỏng, kiểm tra đủ BOQ, NCC không đỏ và 3-way match.",
+  "boss_brief": "DỮ LIỆU HƯ CẤU. Chuẩn bị đủ vật tư và NCC cho gói thử độc lập; chưa phát hành PO thật. Giữ đầy đủ cổng duyệt chất lượng và DOA theo chế độ chạy, kiểm tra đủ BOQ, NCC không đỏ và 3-way match. Mỗi dòng BOQ chọn báo giá rẻ nhất trong các NCC hợp lệ, không đỏ, vật tư được QA chấp nhận và đáp ứng yêu cầu bắt buộc. Nếu bằng giá, ưu tiên giao sớm hơn rồi bảo hành dài hơn. Đơn giá và tổng chỉ là tiền hàng chưa VAT và chưa cước vận chuyển. Chưa có nguồn VAT/cước; không tự tính thuế, tổng hóa đơn hoặc tổng phải thanh toán.",
+  "boq_source": "fixture:packet-v1:procurement/boq.json",
+  "material_review_owner": "Synthetic material review owner",
   "boq": [
     {
       "material_id": "PIPE-01",
@@ -35,6 +37,7 @@
       "legal_ref": "fixture:packet-v1:procurement/NCC-TEST-A/legal_ref.json",
       "financial_ref": "fixture:packet-v1:procurement/NCC-TEST-A/financial_ref.json",
       "hse_ref": "fixture:packet-v1:procurement/NCC-TEST-A/hse_ref.json",
+      "quote_ref": "fixture:quotation:NCC-TEST-A",
       "financial_health": "positive working capital",
       "hse": "training and incident register supplied",
       "quotes": [
@@ -78,6 +81,7 @@
       "legal_ref": "fixture:packet-v1:procurement/NCC-TEST-B/legal_ref.json",
       "financial_ref": "fixture:packet-v1:procurement/NCC-TEST-B/financial_ref.json",
       "hse_ref": "fixture:packet-v1:procurement/NCC-TEST-B/hse_ref.json",
+      "quote_ref": "fixture:quotation:NCC-TEST-B",
       "financial_health": "positive working capital",
       "hse": "training and incident register supplied",
       "quotes": [
@@ -121,6 +125,7 @@
       "legal_ref": "fixture:packet-v1:procurement/NCC-TEST-C/legal_ref.json",
       "financial_ref": "fixture:packet-v1:procurement/NCC-TEST-C/financial_ref.json",
       "hse_ref": "fixture:packet-v1:procurement/NCC-TEST-C/hse_ref.json",
+      "quote_ref": "fixture:quotation:NCC-TEST-C",
       "financial_health": "positive working capital",
       "hse": "training and incident register supplied",
       "quotes": [
@@ -267,6 +272,5 @@
       }
     ],
     "note": "Delivery and invoice records exist only in the acceptance sandbox."
-  },
-  "boq_source": "fixture:packet-v1:procurement/boq.json"
+  }
 }

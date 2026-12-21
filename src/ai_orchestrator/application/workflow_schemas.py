@@ -1,5 +1,6 @@
 """Explicit artifact shapes; free text cannot stand in for scored evidence."""
 
+from copy import deepcopy
 from typing import Any
 
 S = {"type": "string", "minLength": 1}
@@ -14,7 +15,7 @@ def array(item: dict[str, Any], minimum: int = 0) -> dict[str, Any]:
 def obj(**fields: dict[str, Any]) -> dict[str, Any]:
     return {
         "type": "object",
-        "properties": fields,
+        "properties": {key: deepcopy(value) for key, value in fields.items()},
         "required": list(fields),
         "additionalProperties": False,
     }
@@ -22,14 +23,29 @@ def obj(**fields: dict[str, Any]) -> dict[str, Any]:
 
 def artifact_schema(key: str) -> dict[str, Any]:
     from ai_orchestrator.domain.hiring_process import JD_SECTIONS
+    from ai_orchestrator.domain.workflow_text import JD_AUTHORITY_POLICY, JD_KPI_POLICY
 
     text_list = array(S)
     line = obj(material_id=S, supplier_id=S, quantity=N, unit_price=N)
     shapes = {
         "jd": obj(
-            sections=obj(**dict.fromkeys(JD_SECTIONS, S)),
+            sections=obj(
+                **{
+                    name: {"type": "string", "const": JD_AUTHORITY_POLICY}
+                    if name == "Thẩm quyền (DOA)"
+                    else {"type": "string", "const": JD_KPI_POLICY}
+                    if name == "KPI"
+                    else S
+                    for name in JD_SECTIONS
+                }
+            ),
             requirements=array(S, 1),
-            kpis=array(S, 1),
+            kpis={
+                "type": "array",
+                "items": {"type": "string", "const": JD_KPI_POLICY},
+                "minItems": 1,
+                "maxItems": 1,
+            },
         ),
         "rubric": obj(
             criteria=array(
@@ -42,7 +58,7 @@ def artifact_schema(key: str) -> dict[str, Any]:
                     poor=S,
                     evidence_required=S,
                 ),
-                6,
+                1,
             ),
             threshold=N,
             missing_evidence_rule=S,
@@ -67,7 +83,7 @@ def artifact_schema(key: str) -> dict[str, Any]:
                             },
                             reason=S,
                         ),
-                        6,
+                        1,
                     ),
                     strengths=array(S, 1),
                     gaps=array(S, 1),
@@ -149,7 +165,53 @@ def artifact_schema(key: str) -> dict[str, Any]:
             reasons=array(S, 1),
         ),
         "negotiation": obj(
-            negotiation_record=array(S, 1), commercial_conditions=array(S, 1), risks=text_list
+            material_options=array(
+                obj(
+                    material_id=S,
+                    selected_supplier_id=S,
+                    eligible_supplier_ids=array(S, 1),
+                    quantity=N,
+                    quoted_unit_price=N,
+                    delivery_days=N,
+                    warranty_months=N,
+                ),
+                1,
+            ),
+            proposed_actions=array(
+                obj(
+                    material_id=S,
+                    supplier_id=S,
+                    topic={
+                        "type": "string",
+                        "enum": [
+                            "confirm_delivery",
+                            "confirm_warranty",
+                            "request_payment_terms",
+                            "request_freight_quote",
+                            "request_tax_basis",
+                        ],
+                    },
+                    status={"type": "string", "enum": ["proposed_not_agreed"]},
+                ),
+                1,
+            ),
+            unresolved_terms=array(
+                {"type": "string", "enum": ["vat", "freight", "payment_terms", "incoterms"]}, 4
+            ),
+            risks=array(
+                obj(
+                    material_id=S,
+                    kind={
+                        "type": "string",
+                        "enum": [
+                            "long_lead",
+                            "single_eligible_supplier",
+                            "selected_supplier_dependency",
+                            "commercial_terms_unconfirmed",
+                        ],
+                    },
+                )
+            ),
         ),
     }
     return shapes.get(key, obj())
@@ -193,6 +255,8 @@ def validate_shape(value: Any, schema: dict[str, Any], path: str = "artifact") -
     }
     if kind and not known[kind]:
         raise ValueError(path + " must be " + kind)
+    if "const" in schema and value != schema["const"]:
+        raise ValueError(path + " must equal the source policy value")
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError(path + " has an unknown value")
     if kind == "object":
@@ -211,6 +275,8 @@ def validate_shape(value: Any, schema: dict[str, Any], path: str = "artifact") -
     elif kind == "array":
         if len(value) < schema.get("minItems", 0):
             raise ValueError(path + " has too few records")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            raise ValueError(path + " has too many records")
         for index, item in enumerate(value):
             validate_shape(item, schema["items"], path + "[" + str(index) + "]")
     elif kind == "string" and len(value.strip()) < schema.get("minLength", 0):

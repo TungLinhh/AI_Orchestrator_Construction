@@ -181,6 +181,8 @@ RETRYABLE_FAILURES = frozenset(
         "transient",
         "tool_error",
         "internal",
+        "internal_error",
+        "model_rate_limited",
     }
 )
 

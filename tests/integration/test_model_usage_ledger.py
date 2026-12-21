@@ -38,6 +38,22 @@ class _FakeResponse:
 
         self.usage = TokenUsage(input_tokens=120, output_tokens=30, cache_read_tokens=5)
         self.cost_usd = Money("0.00042")
+        self.estimated_cost_usd = Money("0.00042")
+        # A real adapter attaches a verdict. Without one this response is
+        # unaccounted by contract, which is not what this fixture models.
+        from ai_orchestrator.domain.accounting import AccountingStatus, UsageAccounting
+
+        self.accounting = UsageAccounting(
+            status=AccountingStatus.VERIFIED,
+            raw_usage={
+                "prompt_tokens": 120,
+                "completion_tokens": 30,
+                "cache_read_input_tokens": 5,
+                "total_tokens": 150,
+            },
+            verified_usage=self.usage,
+            reported_cost_usd=self.cost_usd,
+        )
         self.latency_ms = 1826
         self.provider = "openrouter"
         self.model_used = "openai/gpt-4.1-mini"
@@ -144,3 +160,83 @@ async def test_a_refusal_is_not_recorded(tenant) -> None:
         .where(ModelUsage.organization_id == tenant.organization_id)
     )
     assert count == 0
+
+
+def _accounted_response(raw_usage: dict) -> object:
+    """A `ModelResponse` the way a real provider builds one, verdict included."""
+    from ai_orchestrator.domain.accounting import classify_usage
+    from ai_orchestrator.models.gateway import ModelResponse
+
+    response = ModelResponse(
+        text="answer",
+        model_used="dots-studio/dots-3-note-preview:free",
+        provider="openrouter",
+        latency_ms=10,
+    )
+    response.install_accounting(classify_usage(raw_usage))
+    return response
+
+
+async def test_a_quarantined_call_records_null_usage_not_zero(tenant) -> None:
+    """Unknown is not zero: a contradicting usage object stores as NULL.
+
+    The token columns are nullable precisely so the ledger can say "we do not
+    know what this call cost" instead of claiming it was free.
+    """
+    agent_id, task_id = await _real_ids(tenant)
+    await _service(tenant)._record_model_call(
+        _accounted_response(
+            {
+                "prompt_tokens": 1446,
+                "completion_tokens": 949,
+                "completion_tokens_details": {"reasoning_tokens": 1006},
+            }
+        ),
+        task_id=task_id,
+        execution_id=None,
+        agent_id=agent_id,
+    )
+    await tenant.session.flush()
+
+    row = (
+        await tenant.session.execute(
+            select(ModelUsage).where(ModelUsage.organization_id == tenant.organization_id)
+        )
+    ).scalar_one()
+    assert row.accounting_status == "quarantined"
+    assert row.input_tokens is None
+    assert row.output_tokens is None
+    assert row.reasoning_tokens is None
+    assert row.cost_usd is None
+    # The provider's own object is preserved for the audit trail.
+    assert row.raw_usage["completion_tokens_details"]["reasoning_tokens"] == 1006
+
+
+async def test_a_verified_call_records_its_counts_and_status(tenant) -> None:
+    agent_id, task_id = await _real_ids(tenant)
+    await _service(tenant)._record_model_call(
+        _accounted_response(
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "completion_tokens_details": {"reasoning_tokens": 20},
+                "cost": "0.0002",
+            }
+        ),
+        task_id=task_id,
+        execution_id=None,
+        agent_id=agent_id,
+    )
+    await tenant.session.flush()
+
+    row = (
+        await tenant.session.execute(
+            select(ModelUsage).where(ModelUsage.organization_id == tenant.organization_id)
+        )
+    ).scalar_one()
+    assert row.accounting_status == "verified"
+    assert row.input_tokens == 100
+    assert row.output_tokens == 30
+    assert row.reasoning_tokens == 20
+    assert Decimal(row.cost_usd) == Decimal("0.000200")
+    assert row.raw_usage["prompt_tokens"] == 100

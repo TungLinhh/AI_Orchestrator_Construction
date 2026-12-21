@@ -30,6 +30,7 @@ from ai_orchestrator.domain.contracts import (
     AgentRuntime,
     RuntimeCapabilities,
 )
+from ai_orchestrator.domain.demo_identity import DEMO_IDENTITY_FIELD
 
 
 @runtime_checkable
@@ -156,6 +157,25 @@ class ScriptedRuntime:
         record_usage: Callable[[Any], Awaitable[None]] | None = None,
         execute_tool: Callable[..., Awaitable[Any]] | None = None,
     ) -> AgentResult:
+        # The scripted provider is also the offline demo provider. For the
+        # public templates we ship a deterministic deliverable that satisfies
+        # the declared contract; it is labelled simulated and is never accepted
+        # as live evidence. Selection requires the server-owned identity and
+        # re-verifies it against the canonical goal and schema, so a custom
+        # brief with the same field names gets the generic scripted output. A
+        # custom planner keeps full control.
+        demo_output = None
+        if self._planner is _default_planner:
+            from ai_orchestrator.agent_runtime.demo_scenarios import (
+                scenario_demo_output,
+            )
+
+            demo_output = scenario_demo_output(
+                (context.task.input or {}).get(DEMO_IDENTITY_FIELD),
+                context.task.goal,
+                context.task.expected_output_schema,
+            )
+
         proposals = self._planner(context)
         if proposals is None:
             proposals = []
@@ -177,7 +197,9 @@ class ScriptedRuntime:
             usage=TokenUsage(input_tokens=self._input_tokens, output_tokens=self._output_tokens),
             cost_usd=Money(str(self._cost)),
             model_used="scripted/deterministic",
-            output={"scripted": True, "proposal_count": len(proposals)},
+            output=demo_output
+            if demo_output is not None
+            else {"scripted": True, "proposal_count": len(proposals)},
         )
 
 

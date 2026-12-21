@@ -9,10 +9,11 @@ a human.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ai_orchestrator.api.deps import (
     ApiContext,
@@ -25,19 +26,97 @@ from ai_orchestrator.api.deps import (
     store_idempotency,
 )
 from ai_orchestrator.api.health import bump
+from ai_orchestrator.domain.admission import bounded_physical_calls
+from ai_orchestrator.domain.demo_identity import DEMO_IDENTITY_FIELD, demo_identity
 from ai_orchestrator.domain.enums import ActorType
 from ai_orchestrator.domain.errors import ValidationError
 from ai_orchestrator.domain.ids import AgentId, TaskId
+from ai_orchestrator.domain.output_contract import schema_from_fields
+from ai_orchestrator.domain.rfq_source import RFQ_SOURCE_SCHEMA, source_snapshot
+from ai_orchestrator.domain.task_information import information_scope
+from ai_orchestrator.domain.template_source import is_template_schema, template_snapshot
 from ai_orchestrator.persistence.repositories.task import (
     DelegationRepository,
     ExecutionRepository,
     TaskRepository,
 )
 
+
+def apply_rfq_execution_limits(
+    task_input: dict[str, Any], *, inherit_from: Mapping[str, Any] | None = None
+) -> None:
+    """Stamp the server-owned RFQ ceilings onto a task.
+
+    The browser may send a cap, a campaign id or a campaign ceiling. None of
+    them are authoritative. A new task gets the live operator values; a source
+    revision passes the original input as ``inherit_from`` so it keeps the same
+    durable campaign and per-task cap instead of minting a fresh quota. Doing
+    this in one helper means creation, scenario launch and revision apply the
+    same rule rather than three near-copies.
+    """
+    from ai_orchestrator.config.settings import get_settings
+
+    settings = get_settings()
+    inherited_cap = (inherit_from or {}).get("physical_call_cap")
+    if (
+        inherited_cap is not None
+        and not isinstance(inherited_cap, bool)
+        and isinstance(inherited_cap, int)
+        and inherited_cap >= 1
+    ):
+        task_input["physical_call_cap"] = min(inherited_cap, 50)
+    else:
+        task_input["physical_call_cap"] = bounded_physical_calls(
+            None, settings.procurement_rfq_physical_call_cap
+        )
+
+    inherited_campaign = (inherit_from or {}).get("physical_call_campaign")
+    inherited_campaign_cap = (inherit_from or {}).get("physical_campaign_call_cap")
+    if inherited_campaign is not None or inherited_campaign_cap is not None:
+        if (
+            isinstance(inherited_campaign, str)
+            and inherited_campaign.strip()
+            and isinstance(inherited_campaign_cap, int)
+            and not isinstance(inherited_campaign_cap, bool)
+            and inherited_campaign_cap >= 1
+        ):
+            task_input["physical_call_campaign"] = inherited_campaign.strip()
+            task_input["physical_campaign_call_cap"] = inherited_campaign_cap
+            return
+        # A revision must not repair a broken original plan by reading the
+        # current settings: that would mint a new campaign for old work.
+        raise ValidationError(
+            "The original task's RFQ campaign plan is incomplete; refusing to "
+            "create a revision under a different campaign"
+        )
+
+    campaign_id = settings.procurement_rfq_campaign_id.strip()
+    campaign_cap = int(settings.procurement_rfq_campaign_physical_call_cap)
+    if not campaign_id and campaign_cap <= 0:
+        task_input.pop("physical_call_campaign", None)
+        task_input.pop("physical_campaign_call_cap", None)
+        return
+    if not campaign_id or campaign_cap <= 0:
+        raise ValidationError(
+            "RFQ campaign configuration is incomplete: set both a campaign id and a "
+            "positive campaign physical-call cap, or neither"
+        )
+    task_input["physical_call_campaign"] = campaign_id
+    task_input["physical_campaign_call_cap"] = campaign_cap
+
+
 router = APIRouter(tags=["tasks"])
 
 
-class CreateTaskRequest(BaseModel):
+class TaskInformationRequest(BaseModel):
+    @field_validator("input", check_fields=False)
+    @classmethod
+    def validate_information_scope(cls, value: dict[str, Any]) -> dict[str, Any]:
+        information_scope(value)
+        return value
+
+
+class CreateTaskRequest(TaskInformationRequest):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(min_length=1, max_length=255)
@@ -66,7 +145,7 @@ class TaskInputRequest(BaseModel):
     clarification: str = Field(min_length=1, max_length=20_000)
 
 
-class CreateDelegationRequest(BaseModel):
+class CreateDelegationRequest(TaskInformationRequest):
     model_config = ConfigDict(extra="forbid")
 
     target_agent_id: str
@@ -187,6 +266,74 @@ async def create_task(
         return {**replayed["response"], "idempotent_replay": True}
 
     repo = TaskRepository(ctx.session, ctx.organization_id)
+    # The catalogue is the authority for a task that names a scenario. The
+    # browser sends only the key; it cannot substitute a brief, weaken the
+    # contract, or claim an offline fixture identity. A changed brief is a new
+    # source revision, not a silent edit of the confirmed snapshot.
+    task_input = dict(body.input)
+    expected_output_schema = body.expected_output_schema
+    # A client-supplied identity is never trusted, even for a task that names no
+    # scenario. Remove it first and only the server may write it back.
+    task_input.pop(DEMO_IDENTITY_FIELD, None)
+    scenario_key_provided = "scenario_key" in task_input
+    scenario_key = task_input.get("scenario_key")
+    if scenario_key_provided:
+        from ai_orchestrator.application.scenarios import by_key
+
+        if not isinstance(scenario_key, str) or not scenario_key.strip():
+            raise ValidationError("scenario_key must name a catalogue scenario")
+        scenario = by_key(scenario_key)
+        if scenario is None:
+            raise ValidationError("scenario_key does not name a catalogue scenario")
+        if body.goal != scenario.goal:
+            if scenario.source_facts:
+                raise ValidationError(
+                    "The brief differs from the confirmed source snapshot; create a new "
+                    "source revision instead of editing the facts silently"
+                )
+            raise ValidationError(
+                "The brief differs from the catalogue scenario; submit the catalogue "
+                "brief or create an ordinary task from free text"
+            )
+        canonical_schema = schema_from_fields(scenario.expected_output)
+        if (
+            body.expected_output_schema is not None
+            and body.expected_output_schema != canonical_schema
+        ):
+            raise ValidationError("The declared output contract does not match the scenario")
+        expected_output_schema = canonical_schema
+        # The identity is derived from the canonical entry after the checks
+        # above, so a forged value cannot survive and an accepted task always
+        # carries the exact identity the runtime re-verifies.
+        task_input[DEMO_IDENTITY_FIELD] = demo_identity(
+            scenario.key, scenario.goal, canonical_schema
+        )
+        if scenario.source_facts:
+            facts = scenario.source_facts.get("facts")
+            schema = scenario.source_facts.get("schema")
+            if not isinstance(facts, dict):
+                raise ValidationError("The scenario source snapshot is incomplete")
+            if schema == RFQ_SOURCE_SCHEMA:
+                snapshot = source_snapshot(facts)
+                # The RFQ campaign ceiling is an RFQ acceptance control. A HR
+                # or quote template has no campaign and must not inherit it;
+                # doing so would either mint a hidden RFQ campaign or refuse a
+                # perfectly ordinary template task.
+                apply_rfq_execution_limits(task_input)
+            elif is_template_schema(schema):
+                snapshot = template_snapshot(schema, facts)
+                # Public template artifacts are drafts for a person to read.
+                # Valid JSON is not approval: the run stops for review and a
+                # request for changes creates a new source revision.
+                task_input["requires_human_review"] = True
+            else:
+                raise ValidationError("The scenario source snapshot has an unknown schema")
+            # Who triggered this run is part of the provenance, not a claim about
+            # which factual values they edited. The facts themselves remain the
+            # catalogue snapshot and are checked by hash.
+            snapshot["confirmed_by"] = str(ctx.actor.id)
+            snapshot["confirmed_actor_kind"] = ctx.actor.kind.value
+            task_input["source_facts"] = snapshot
     deadline = None
     if body.deadline_at:
         from datetime import datetime
@@ -217,9 +364,9 @@ async def create_task(
         org_unit_id=body.org_unit_id,
         parent_task_id=body.parent_task_id,
         priority=body.priority,
-        input=body.input,
+        input=task_input,
         constraints=body.constraints,
-        expected_output_schema=body.expected_output_schema,
+        expected_output_schema=expected_output_schema,
         budget_limit_usd=body.budget_limit_usd,
         budget_limit_tokens=body.budget_limit_tokens,
         deadline_at=deadline,

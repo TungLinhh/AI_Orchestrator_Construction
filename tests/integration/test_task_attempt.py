@@ -42,6 +42,7 @@ class PausedRuntime:
                     provider="unit-fake",
                     model_used="attempt-fixture",
                     usage=TokenUsage(input_tokens=13, output_tokens=5),
+                    usage_is_measured=True,
                 )
             )
         self.started.set()

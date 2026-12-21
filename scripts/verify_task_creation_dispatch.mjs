@@ -55,7 +55,8 @@ scenario.context.state.scenarios = [{key: 'schedule', title: 'Schedule assessmen
 scenario.element('scenario').value = 'schedule';
 await scenario.run();
 assert.equal(scenario.calls[0].path, '/tasks');
-assert.deepEqual(scenario.calls[0].body.input, {owning_department: 'Design Agent', owning_office: 'Middle Office'});
+assert.deepEqual(scenario.calls[0].body.input, {owning_department: 'Design Agent', owning_office: 'Middle Office',
+  scenario_key: 'schedule'});
 assert.deepEqual(scenario.calls[0].body.expected_output_schema, {type: 'object', required: ['risks']});
 
 for (const workflow of ['document_review', 'quote_comparison']) {
@@ -185,8 +186,98 @@ specialized.context.apiGet = async path => path === '/console/context' ? {actor_
 vm.runInContext('taskReport={task:{id:"tsk_source",status:"waiting_for_input"}}', specialized.context);
 await specialized.context.renderTaskClarification({id:'tsk_source',status:'waiting_for_input'});
 assert.equal(specialized.nodes.has('taskClarification'), false);
+// Resume the actual missing-source UI after binding commits but run fails.
+// Re-reading the durable manifest also recovers a lost /sources response.
+for (const failure of ['run', 'binding-response']) {
+  const resume = harness();
+  resume.context.window.location = {hash: ''};
+  resume.context.parseHash = () => ({arg: 'tsk_source_resume'});
+  resume.context.toast = text => resume.notices.push(text);
+  resume.context.renderOneTask = async () => {};
+  let bound = false, runCalls = 0, failOnce = true;
+  resume.context.apiGet = async path => {
+    if (path.endsWith('/artifacts')) return {items: []};
+    if (path.endsWith('/sources')) return {manifest: bound ? {sources: [{id: 'src_mock'}]} : null};
+    if (path === '/source-files') return {items: [{id:'src_mock', synthetic:true, state:'ready'}], total:1};
+    return {id:'tsk_source_resume', status:'waiting_for_input', input:{source_workflow:'document_review'}};
+  };
+  resume.context.apiPost = async (path, body) => {
+    resume.calls.push({path, body});
+    if (path.startsWith('/source-files/mock')) return {items:[{id:'src_mock'}]};
+    if (path.endsWith('/sources')) {
+      bound = true;
+      if (failure === 'binding-response' && failOnce) {failOnce = false; throw new Error('Lost binding response');}
+    }
+    if (path.endsWith('/run')) {
+      runCalls++;
+      if (failure === 'run' && failOnce) {failOnce = false; throw new Error('Temporary run failure');}
+    }
+    return {};
+  };
+  resume.element('sourceHeading').scrollIntoView = () => {};
+  resume.element('sourceRevisionWrap').dataset.original = 'tsk_source_resume';
+  await resume.context.window.SourceUI.task('tsk_source_resume');
+  resume.element('sourcePickForTask').onclick();
+  resume.radios[1].checked = true;
+  await Promise.all([resume.element('sourceResume').onclick(), resume.element('sourceResume').onclick()]);
+  const persistedGet = resume.context.apiGet;
+  const beforeConflict = resume.calls.length;
+  resume.context.apiGet = async path => path.endsWith('/sources')
+    ? {manifest:{sources:[{id:'different_source'}]}} : persistedGet(path);
+  await resume.element('sourceResume').onclick();
+  assert.equal(resume.calls.length, beforeConflict, 'different persisted sources must never be overwritten or run silently');
+  assert.ok(resume.element('sourceNotice').textContent.includes('already has different sources'));
+  resume.context.apiGet = persistedGet;
+  await resume.element('sourceResume').onclick();
+  assert.equal(resume.calls.filter(call => call.path.endsWith('/sources')).length, 1, 'retry never replaces immutable manifest');
+  assert.equal(runCalls, failure === 'run' ? 2 : 1);
+  assert.equal(resume.context.window.location.hash, '#/give/tsk_source_resume');
+  assert.equal(resume.element('sourceResume').hidden, true);
+}
+
+
+
+// Ready templates route to their exact department owner. Execute the shipped
+// change/Run handlers; a missing department must never fall back to the CEO.
+for (const [keys, agentName, agentId, office] of [
+  [['hr-interview-invitation', 'hr-onboarding-checklist'], 'HR Agent', 'hr-agent', 'back-office'],
+  [['procurement-rfq-draft', 'procurement-quote-comparison'], 'Procurement Agent', 'procurement-agent', 'front-office'],
+]) {
+  for (const key of keys) {
+    const demo = harness();
+    demo.context.state.scenarios = [{key, title: 'Synthetic demo', goal: 'Complete synthetic brief',
+      direct_owner: true, synthetic: true, task_type: 'analysis', agent_name: agentName,
+      office, ...(agentName === 'Procurement Agent' ? {information_scope: 'provided_input_only'} : {}),
+      ...(key === 'procurement-rfq-draft' ? {source_facts: {schema: 'rfq-source-facts/v1'}} : {}),
+      deliverable: 'Usable draft', expected_output_schema: {type: 'object'}}];
+    demo.element('agent').options = [{value: 'chief', textContent: 'Executive Agent — company'},
+      {value: agentId, textContent: agentName + ' — department'}];
+    demo.element('scenario').value = key;
+    demo.element('scenario').onchange();
+    assert.equal(demo.element('agent').value, agentId);
+    assert.equal(demo.element('taskType').value, 'analysis');
+    assert.equal(demo.element('goal').value, 'Complete synthetic brief');
+    assert.match(demo.element('scenarioHint').textContent, /Dữ liệu giả lập/);
+    await demo.run();
+    assert.equal(demo.calls[0].body.owner_agent_id, agentId);
+    assert.equal(demo.calls[0].body.input.synthetic, true);
+    assert.equal(demo.calls[0].body.task_type, 'analysis');
+    assert.equal(demo.calls[0].body.input.information_scope,
+      agentName === 'Procurement Agent' ? 'provided_input_only' : undefined);
+    assert.equal(demo.calls[0].body.input.scenario_key, key,
+      'every catalogue template is resolved by key, never by browser-supplied facts');
+  }
+  const missing = harness();
+  missing.context.state.scenarios = [{key: 'missing', direct_owner: true,
+    agent_name: agentName, goal: 'Synthetic brief', deliverable: 'A draft'}];
+  missing.element('agent').options = [{value: 'chief', textContent: 'Executive Agent — company'}];
+  missing.element('scenario').value = 'missing';
+  missing.element('scenario').onchange();
+  await missing.run();
+  assert.equal(missing.calls.length, 0, 'No silent chief fallback for missing ' + agentName);
+}
 console.log(JSON.stringify({passed: true, checks: ['ordinary payload', 'scenario contract', 'two explicit source workflows',
   'ordinary selected uploads use cited-report runtime preserving HR goal/owner', 'scenario contract never silently replaced', 'explicit clear allows ordinary', 'pending upload not silently dropped',
   'source workflow requires selection mode', 'clarification saves with tenant/idempotency and never auto-runs',
   'specialized source workflow keeps its own input controller', 'empty clarification rejected',
-  'ambiguous save retries same idempotency key', 'owner picker excludes paused/retired agents and keeps active HR'], live_requests: 0}));
+  'ambiguous save retries same idempotency key', 'owner picker excludes paused/retired agents and keeps active HR', 'source resume retries after run failure or lost binding response without rebinding', 'concurrent source resume clicks share one in-flight operation'], hr_template_dispatch: true, procurement_template_dispatch: true, provided_input_scope_dispatch: true, live_requests: 0}));

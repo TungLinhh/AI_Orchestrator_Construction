@@ -31,6 +31,7 @@ class CompletedRuntime:
                     model_used="synthetic",
                     provider="fake",
                     usage=usage,
+                    usage_is_measured=True,
                     cost_usd=Money("0.0001"),
                 )
             )

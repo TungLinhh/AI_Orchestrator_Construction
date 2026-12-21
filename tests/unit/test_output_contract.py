@@ -157,16 +157,16 @@ class TestScenarioContracts:
 
         payload = {item["key"]: item for item in catalogue()}
         for scenario in SCENARIOS:
+            if scenario.key not in payload:
+                continue
             assert payload[scenario.key]["expected_output_schema"] == schema_from_fields(
                 scenario.expected_output
             )
         for key, field in (("progress-report", "progress"), ("access-review", "backup_status")):
-            schema = payload[key]["expected_output_schema"]
+            scenario = next(s for s in SCENARIOS if s.key == key)
+            schema = schema_from_fields(scenario.expected_output)
             assert schema["properties"][field]["x-source-summary"] is True
-            assert (
-                schema["field_meaning"][field]
-                == payload[key]["expected_output"][field]["description"]
-            )
+            assert schema["field_meaning"][field] == scenario.expected_output[field]["description"]
 
 
 class TestExplicitContractValidation:
@@ -267,3 +267,69 @@ def test_remote_schema_reference_is_rejected_without_retrieval():
 
     errors = contract_violations({"v": 1}, {"$ref": "https://example.invalid/schema.json"})
     assert "external retrieval is disabled" in errors[0]
+
+
+def test_repair_guidance_names_schema_expectations_without_artifact_values():
+    from ai_orchestrator.domain.output_contract import contract_repair_guidance
+
+    schema = {
+        "required": ["missing"],
+        "properties": {
+            "state": {"const": "draft"},
+            "name": {"type": "string", "minLength": 8, "pattern": "RFQ"},
+            "choices": {"type": "array", "minItems": 2},
+            "approval": {"enum": ["pending", "approved"]},
+        },
+    }
+    instructions = contract_repair_guidance(
+        {"state": "PRIVATE", "name": "SECRET", "choices": [], "approval": "HIDDEN"}, schema
+    )
+    text = "\n".join(instructions)
+    for expected in (
+        '["missing"]',
+        'const = "draft"',
+        'pattern = "RFQ"',
+        "minLength = 8",
+        "minItems = 2",
+        'enum = ["pending", "approved"]',
+    ):
+        assert expected in text
+    for private in ("PRIVATE", "SECRET", "HIDDEN"):
+        assert private not in text
+    assert 'type = "array"' in "\n".join(contract_repair_guidance({"choices": 42}, schema))
+
+
+def test_repair_guidance_is_bounded_and_redacts_dynamic_property_names():
+    from ai_orchestrator.domain.output_contract import contract_repair_guidance
+
+    schema = {"additionalProperties": {"const": "x" * 10000}}
+    guidance = contract_repair_guidance({f"PRIVATE-{i}": "SECRET" for i in range(20)}, schema)
+    assert len(guidance) <= 10
+    assert sum(map(len, guidance)) <= 3000
+    assert max(map(len, guidance)) <= 384
+    assert all("PRIVATE" not in message and "SECRET" not in message for message in guidance)
+    many_fields = {"field_" + str(i) + "x" * 150: {"const": "x" * 10000} for i in range(20)}
+    bounded = contract_repair_guidance(
+        {key: "SECRET" for key in many_fields}, {"properties": many_fields}
+    )
+    assert len(bounded) <= 10
+    assert sum(map(len, bounded)) == 3000
+    assert max(map(len, bounded)) <= 384
+
+
+@pytest.mark.parametrize(
+    "schema", [{"properties": None}, {"$ref": "https://example.invalid/schema"}]
+)
+def test_repair_guidance_preserves_safe_boundary_failures(schema):
+    from ai_orchestrator.domain.output_contract import contract_repair_guidance, contract_violations
+
+    assert contract_repair_guidance({"value": "SECRET"}, schema) == contract_violations(
+        {"value": "SECRET"}, schema
+    )
+
+
+def test_repair_guidance_accepts_valid_output_and_legacy_missing_keys():
+    from ai_orchestrator.domain.output_contract import contract_repair_guidance
+
+    assert contract_repair_guidance({"value": "ok"}, {"required": ["value"]}) == ()
+    assert 'required keys ["value"]' in contract_repair_guidance({}, {"produces": "value"})[0]

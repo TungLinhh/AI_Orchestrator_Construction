@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.responses import Response
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select, text
 
 from ai_orchestrator.api.deps import ApiContext, get_context
@@ -20,7 +21,7 @@ from ai_orchestrator.domain.business_workflow import RUBRIC_SPEC
 from ai_orchestrator.domain.errors import PreconditionError, ValidationError
 from ai_orchestrator.domain.procurement_intake import ProcurementIntake
 from ai_orchestrator.domain.workflow_lifecycle import WorkflowKind
-from ai_orchestrator.domain.workflow_revision import HiringBrief
+from ai_orchestrator.domain.workflow_revision import HiringBrief, HiringCriterion, HiringRubric
 from ai_orchestrator.persistence.models import Task
 from ai_orchestrator.persistence.repositories.task import TaskRepository
 
@@ -40,6 +41,16 @@ class HiringRequest(BaseModel):
     salary_min: int = Field(gt=0)
     salary_max: int = Field(gt=0)
     start_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    rubric_spec: list[HiringCriterion] | None = None
+    rubric_threshold: int = Field(default=70, ge=0, le=100, strict=True)
+
+    @model_validator(mode="after")
+    def role_rubric(self) -> HiringRequest:
+        if self.rubric_spec is None and "mep" not in self.position.casefold():
+            raise ValueError("Provide role-specific rubric criteria for a non-MEP position")
+        if self.rubric_spec is not None:
+            HiringRubric(rubric_spec=self.rubric_spec, rubric_threshold=self.rubric_threshold)
+        return self
 
 
 @router.post("/workflows/hiring", status_code=201)
@@ -51,10 +62,16 @@ async def hiring(body: HiringRequest, ctx: ApiContext = Depends(get_context)) ->
         date.fromisoformat(body.start_date)
     except ValueError as exc:
         raise ValidationError("Start date must be a valid calendar date") from exc
+    rubric = HiringRubric(
+        rubric_spec=body.rubric_spec
+        if body.rubric_spec is not None
+        else [HiringCriterion(key=key, max_points=weight) for key, weight in RUBRIC_SPEC],
+        rubric_threshold=body.rubric_threshold,
+    )
     brief = {
         **body.model_dump(),
         "headcount": 1,
-        "rubric_spec": [{"key": key, "max_points": weight} for key, weight in RUBRIC_SPEC],
+        **rubric.model_dump(exclude_none=True),
     }
     root = await create_workflow(ctx.session, ctx.organization_id, "mep_hiring", "live", brief)
     return {"id": root, "mode": "live", "synthetic": body.synthetic, "started": False}
@@ -72,7 +89,7 @@ async def procurement(
 
 class RevisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    brief: HiringBrief
+    brief: HiringBrief | ProcurementIntake
     expected_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
     reason: str = Field(min_length=10, max_length=10000)
 
@@ -167,6 +184,23 @@ async def listing(
     }
 
 
+@router.get("/workflows/examples/intake")
+async def example_intake(
+    kind: Literal["procurement"], ctx: ApiContext = Depends(get_context)
+) -> dict[str, Any]:
+    """Read-only fictional sources for the real intake form, without later evidence."""
+    ctx.require_admin()
+    brief = procurement_fixture()
+    brief.pop("delivery")
+    brief["boss_brief"] += (
+        " Đợt này dùng model thật với nguồn hư cấu; duyệt chất lượng và DOA "
+        "phải được ghi nhận qua giao diện bởi người vận hành thử nghiệm, "
+        "không tự duyệt và không coi là quyết định mua hàng thật."
+    )
+    intake = ProcurementIntake.model_validate(brief)
+    return {"kind": kind, "synthetic": True, "intake": intake.model_dump(mode="json")}
+
+
 @router.post("/workflows/examples", status_code=201)
 async def example(body: ExampleRequest, ctx: ApiContext = Depends(get_context)) -> dict[str, Any]:
     ctx.require_admin()
@@ -179,7 +213,40 @@ async def example(body: ExampleRequest, ctx: ApiContext = Depends(get_context)) 
 async def detail(
     root_id: str, request: Request, ctx: ApiContext = Depends(get_context)
 ) -> dict[str, Any]:
-    return await BusinessWorkflowService(request.app.state.db, ctx.organization_id).report(root_id)
+    report = await BusinessWorkflowService(request.app.state.db, ctx.organization_id).report(
+        root_id
+    )
+    if report["kind"] == "procurement" and ctx.is_admin:
+        root = await TaskRepository(ctx.session, ctx.organization_id).get(root_id)
+        # The common report historically exposes only hiring-editable fields.
+        # Supply source intake for the revision editor, never delivery/approval evidence.
+        report["brief"] = {
+            key: value
+            for key, value in root.input["brief"].items()
+            if key in ProcurementIntake.model_fields
+        }
+    return report
+
+
+@router.get("/workflows/{root_id}/artifacts/download")
+async def download_workflow_artifacts(
+    root_id: str, request: Request, ctx: ApiContext = Depends(get_context)
+) -> Response:
+    from ai_orchestrator.application.workflow_exports import render_workflow_bundle
+
+    report = await BusinessWorkflowService(request.app.state.db, ctx.organization_id).report(
+        root_id
+    )
+    content = render_workflow_bundle(report).encode("utf-8")
+    return Response(
+        content,
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="workflow-artifacts.md"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @router.post("/workflows/{root_id}/run")
@@ -199,6 +266,16 @@ async def run(
         raise PreconditionError(
             "Recruitment needs new source evidence in a reviewed revision",
             details=report["waiting"],
+        )
+    if report.get("correction"):
+        raise PreconditionError(
+            "Correct the delivery evidence before resuming; the three-way match has a discrepancy",
+            details={"correction": report["correction"]},
+        )
+    if report.get("requested_input"):
+        raise PreconditionError(
+            "Answer the outstanding question before resuming",
+            details={"requested_input": report["requested_input"]},
         )
     from ai_orchestrator.application.workflow_commands import command_for
 
@@ -273,6 +350,72 @@ async def evidence(
     }
 
 
+class CorrectionRequest(BaseModel):
+    """Corrected delivery evidence for a workflow paused on a mismatch."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    stage_key: Literal["delivery"] = "delivery"
+    expected_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    evidence: dict[str, Any]
+    reason: str = Field(min_length=5, max_length=10000)
+
+
+class SupplementRequest(BaseModel):
+    """A human answer to a model stage's structured input request."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    stage_key: str = Field(min_length=1, max_length=100)
+    expected_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    answer: str = Field(min_length=1, max_length=10000)
+    reason: str = Field(default="", max_length=10000)
+
+
+@router.post("/workflows/{root_id}/corrections")
+async def corrections(
+    root_id: str, body: CorrectionRequest, request: Request, ctx: ApiContext = Depends(get_context)
+) -> dict[str, Any]:
+    """Record corrected evidence and resume the workflow in place.
+
+    The discrepancy is not a dead end: the previous evidence, the operator, the
+    time and the reason are kept, and the affected match re-runs with the fix.
+    """
+    ctx.require_human()
+    result = await BusinessWorkflowService(
+        request.app.state.db, ctx.organization_id
+    ).correct_evidence(
+        root_id,
+        body.stage_key,
+        body.evidence,
+        body.reason,
+        ctx.actor,
+        expected_version=body.expected_version,
+    )
+    await request.app.state.workflow_drivers.submit(
+        ctx.organization_id, root_id, WorkflowKind.BUSINESS, session=ctx.session
+    )
+    return result
+
+
+@router.post("/workflows/{root_id}/supplements")
+async def supplements(
+    root_id: str, body: SupplementRequest, request: Request, ctx: ApiContext = Depends(get_context)
+) -> dict[str, Any]:
+    """Answer an outstanding business question and resume the same workflow."""
+    ctx.require_human()
+    result = await BusinessWorkflowService(request.app.state.db, ctx.organization_id).supply_input(
+        root_id,
+        body.stage_key,
+        body.answer,
+        body.reason,
+        ctx.actor,
+        expected_version=body.expected_version,
+    )
+    await request.app.state.workflow_drivers.submit(
+        ctx.organization_id, root_id, WorkflowKind.BUSINESS, session=ctx.session
+    )
+    return result
+
+
 @router.post("/workflows/{root_id}/retry", status_code=201)
 async def retry(root_id: str, ctx: ApiContext = Depends(get_context)) -> dict[str, Any]:
     ctx.require_admin()
@@ -280,9 +423,15 @@ async def retry(root_id: str, ctx: ApiContext = Depends(get_context)) -> dict[st
     if (
         source.parent_task_id
         or not source.input.get("business_workflow")
-        or source.status != "failed"
+        or not (
+            source.status == "failed"
+            or (
+                source.status == "completed"
+                and source.input.get("business_workflow") == "procurement"
+            )
+        )
     ):
-        raise PreconditionError("Retry requires a failed business workflow")
+        raise PreconditionError("Retry requires a failed workflow or completed procurement review")
     await ctx.session.execute(
         text("SELECT pg_advisory_xact_lock(hashtext(:org), hashtext(:root))"),
         {"org": ctx.organization_id, "root": "retry:" + root_id},

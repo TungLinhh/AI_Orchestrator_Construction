@@ -41,6 +41,14 @@ def digest(value: Any) -> str:
     ).hexdigest()
 
 
+def _sop_keys(task: Task) -> tuple[str, ...]:
+    """The selected SOP's deliverable keys, or an empty tuple when none was chosen."""
+    keys = task.input.get("sop_keys") or ()
+    if not isinstance(keys, list):
+        return ()
+    return tuple(str(key) for key in keys if isinstance(key, str) and key.strip())
+
+
 async def parse_file(filename: str, content: bytes) -> dict[str, Any]:
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -142,7 +150,18 @@ class SourceIntake:
         classification: DataClassification,
         unit: str | None = None,
         mock: bool = False,
+        synthetic: bool = False,
     ) -> SourceFile:
+        """Store one uploaded source.
+
+        `synthetic` is an explicit operator declaration that the file is trial
+        data, not a customer document. It is never inferred from the filename or
+        the text: guessing provenance is how a fixture came to be treated as a
+        real source, which is the failure this parameter exists to make
+        impossible. A real upload leaves it False and is labelled real; an
+        acceptance upload sets it True and every downstream manifest, export and
+        audit line says so.
+        """
         if unit is not None:
             from ai_orchestrator.persistence.models import OrgUnit
 
@@ -164,6 +183,7 @@ class SourceIntake:
                 "warnings": [],
                 "error": str(exc),
             }
+        is_synthetic = mock or synthetic
         file = SourceFile(
             id=make_id("src"),
             organization_id=self.org,
@@ -174,7 +194,7 @@ class SourceIntake:
             sha256=hashlib.sha256(content).hexdigest(),
             content=content,
             classification=classification.value,
-            synthetic=mock,
+            synthetic=is_synthetic,
             origin="mock" if mock else "upload",
             uploaded_by=str(actor.id),
             state=extraction["state"],
@@ -304,12 +324,13 @@ class SourceIntake:
                 }
             )
         expected = None
-        if task.input["source_workflow"] == "quote_comparison":
+        if task.input.get("source_workflow") == "quote_comparison":
             expected = compare_quotes([table for f in files for table in f["tables"]])
         return {
             "manifest": {**manifest.snapshot, "id": manifest.id, "sha256": manifest.sha256},
             "sources": files,
             "expected": expected,
+            "sop_keys": _sop_keys(task),
             "classification": highest_classification(
                 [entry["classification"] for entry in manifest.snapshot["sources"]]
             ),
@@ -320,7 +341,15 @@ class SourceIntake:
     ) -> None:
         from ai_orchestrator.application.source_exports import render_exports
 
-        validate_report(output, source_context["sources"], source_context["expected"])
+        validate_report(
+            output,
+            source_context["sources"],
+            source_context["expected"],
+            _sop_keys(task) or None,
+            task.input.get("sop_code"),
+            task.input.get("sop_guidance"),
+            task.input.get("sales_requirements"),
+        )
         if await self.session.scalar(
             select(SourceArtifact.id)
             .where(SourceArtifact.organization_id == self.org, SourceArtifact.task_id == task.id)

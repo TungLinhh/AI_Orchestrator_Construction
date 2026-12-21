@@ -469,7 +469,62 @@ class ApprovalService:
             # already timed out.
             .execution_options(synchronize_session="fetch")
         )
-        return list(result.scalars())
+        expired = list(result.scalars())
+        if expired:
+            await self._recover_expired_draft_reviews(expired)
+        return expired
+
+    async def _recover_expired_draft_reviews(self, expired_ids: list[str]) -> None:
+        """Do not leave a task waiting on a review that can no longer be decided.
+
+        The approval row is correctly expired, but a review-only task has no
+        agent turn behind it. Without this transition its page still says
+        "waiting for approval" and every button fails. Moving it to
+        ``needs_changes`` preserves the draft and points the person at the source
+        revision path.
+        """
+        from ai_orchestrator.domain.state_machines import Transition
+        from ai_orchestrator.persistence.models import Task
+        from ai_orchestrator.persistence.repositories.task import TaskRepository
+
+        rows = list(
+            await self._session.scalars(
+                select(Approval).where(
+                    Approval.organization_id == self._org,
+                    Approval.id.in_(expired_ids),
+                )
+            )
+        )
+        repo = TaskRepository(self._session, self._org)
+        for approval in rows:
+            if (approval.action_payload or {}).get("review_only") is not True:
+                continue
+            if not approval.task_id:
+                continue
+            task = await self._session.scalar(
+                select(Task)
+                .where(
+                    Task.organization_id == self._org,
+                    Task.id == approval.task_id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if task is None or task.status != "waiting_for_approval":
+                continue
+            note = (
+                "The review window expired before a decision. Create a source revision to continue."
+            )
+            task = await repo.transition(task.id, Transition.REQUEST_CHANGES, error=note)
+            task.input = {
+                **(task.input or {}),
+                "changes_requested": {
+                    "note": note,
+                    "by": "system:review-expiry",
+                    "at": utcnow().isoformat(),
+                },
+            }
+            await self._session.flush()
 
     async def pending_for_task(self, task_id: str) -> Sequence[Approval]:
         result = await self._session.execute(

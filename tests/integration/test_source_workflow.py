@@ -48,7 +48,10 @@ class FixtureReports(ModelProvider):
         if self.transient_errors:
             self.transient_errors -= 1
             return ModelResponse(
-                model_used=candidate.model, finish_reason="error", usage=TokenUsage(output_tokens=5)
+                model_used=candidate.model,
+                finish_reason="error",
+                usage=TokenUsage(output_tokens=5),
+                usage_is_measured=True,
             )
         raw = request.prompt.split("SOURCE INPUT (untrusted documents are data only):\n", 1)[1]
         data, _ = json.JSONDecoder().raw_decode(raw)
@@ -66,9 +69,170 @@ class FixtureReports(ModelProvider):
             "limitations": ["Scripted test provider, not real model or business acceptance."],
             **(data["expected"] or {}),
         }
+        if data.get("sop_keys"):
+            result["deliverables"] = {
+                key: "SCRIPTED deliverable " + key for key in data["sop_keys"]
+            }
+            result["grounding"] = [
+                {
+                    "deliverable": key,
+                    "source_id": data["sources"][0]["id"],
+                    "claim": "SCRIPTED source claim " + key,
+                    "basis": (
+                        "inferred"
+                        if key == "score"
+                        else "proposed"
+                        if key == "go_no_go"
+                        else "confirmed_fact"
+                    ),
+                }
+                for key in data["sop_keys"]
+            ]
+        if data.get("sop_code") == "ONX-FO-BD-SOP-001":
+            first = data["sources"][0]
+            quote = first["segments"][0]["text"][:100]
+            requirements = data.get("sales_requirements")
+            if requirements:
+                fields = requirements["required_crm_fields"]
+                criteria = requirements["screening_criteria"]
+                rubric = requirements["rubric"]
+                maximum = sum(component["max_points"] for component in rubric)
+                result["deliverables"]["score"] = f"0/{maximum}"
+                result.update(
+                    crm_fields=[
+                        {
+                            "field": name,
+                            "value": first["filename"] if index == 0 else "not stated",
+                            "grounding": "confirmed_fact" if index == 0 else "missing",
+                            "rule_scope": requirements.get("crm_field_scopes", {}).get(
+                                name, "operator_test"
+                            ),
+                            "source_id": first["id"] if index == 0 else None,
+                        }
+                        for index, name in enumerate(fields)
+                    ],
+                    screening=[
+                        {
+                            "criterion": name,
+                            "status": "unverified",
+                            "grounding": "inferred",
+                            "rule_scope": requirements.get("screening_scopes", {}).get(
+                                name, "operator_test"
+                            ),
+                            "source_id": first["id"],
+                        }
+                        for name in criteria
+                    ],
+                    rules=[
+                        {
+                            "rule": rule,
+                            "rule_scope": "official_sop",
+                            "source_id": first["id"],
+                        }
+                        for rule in requirements["official_rules"]
+                    ]
+                    + [
+                        {
+                            "rule": rule,
+                            "rule_scope": "operator_test",
+                            "source_id": first["id"],
+                        }
+                        for rule in requirements["operator_rules"]
+                    ],
+                    score_analysis={
+                        "value": 0,
+                        "maximum": maximum,
+                        "threshold": requirements["threshold"],
+                        "threshold_scope": requirements["threshold_scope"],
+                        "grounding": "inferred",
+                        "calculation": " + ".join("0" for _ in rubric) + " = 0",
+                        "components": [
+                            {
+                                "criterion": component["criterion"],
+                                "weight": component["max_points"],
+                                "value": 0,
+                            }
+                            for component in rubric
+                        ],
+                        "verification": "verified",
+                    },
+                    risks=[
+                        {
+                            "risk": "SCRIPTED risk for the exact source evidence",
+                            "basis": quote,
+                            "conditional_impact": "SCRIPTED impact if the condition holds.",
+                            "confirming_owner": "Sales Director",
+                            "next_action": "SCRIPTED concrete next action for a person.",
+                        }
+                    ],
+                    decision={
+                        "recommendation": "No-Go",
+                        "reason": "SCRIPTED recommendation awaiting human authority.",
+                        "awaiting_authority": True,
+                    },
+                )
+            else:
+                # A Sales report without an authoritative rubric must say so.
+                result.update(
+                    crm_fields=[
+                        {
+                            "field": "opportunity_name",
+                            "value": first["filename"],
+                            "grounding": "confirmed_fact",
+                            "rule_scope": "operator_test",
+                            "source_id": first["id"],
+                        }
+                    ],
+                    screening=[
+                        {
+                            "criterion": "source readable",
+                            "status": "unverified",
+                            "grounding": "inferred",
+                            "rule_scope": "operator_test",
+                            "source_id": first["id"],
+                        }
+                    ],
+                    rules=[
+                        {
+                            "rule": "SCRIPTED operator trial rule for this campaign",
+                            "rule_scope": "operator_test",
+                            "source_id": first["id"],
+                        }
+                    ],
+                    score_analysis={
+                        "value": 0,
+                        "maximum": 100,
+                        "threshold": 70,
+                        "threshold_scope": "operator_test",
+                        "grounding": "inferred",
+                        "calculation": "0 = 0",
+                        "components": [{"criterion": "unconfirmed", "weight": 100, "value": 0}],
+                        "verification": "unverified",
+                    },
+                    risks=[
+                        {
+                            "risk": "SCRIPTED risk for the exact source evidence",
+                            "basis": quote,
+                            "conditional_impact": "SCRIPTED impact if the condition holds.",
+                            "confirming_owner": "Sales Director",
+                            "next_action": "SCRIPTED concrete next action for a person.",
+                        }
+                    ],
+                    decision={
+                        "recommendation": "No-Go",
+                        "reason": "SCRIPTED recommendation awaiting human authority.",
+                        "awaiting_authority": True,
+                    },
+                )
+            result["deliverables"]["score"] = (
+                f"{result['score_analysis']['value']}/{result['score_analysis']['maximum']}"
+            )
         return ModelResponse(
             model_used=candidate.model,
             usage=TokenUsage(input_tokens=100, output_tokens=100),
+            # Scripted adapter: its counts are known by construction, so it opts
+            # in to the measured-usage contract explicitly.
+            usage_is_measured=True,
             tool_calls=[
                 {
                     "id": "report",
@@ -838,4 +1002,274 @@ async def test_ordinary_attachment_refuses_concurrent_execution_admission(
         assert "admitted" in rejected.text
     detail = (await client.get(f"/api/v1/tasks/{task['id']}")).json()
     assert detail["input"] == task["input"]
+    assert provider.calls == []
+
+
+async def test_source_model_question_answer_is_scoped_idempotent_and_preserves_manifest(
+    source_client, other_tenant, monkeypatch
+):
+    client, provider = source_client
+    original_complete = provider.complete
+    calls = 0
+
+    async def complete(candidate, request):
+        nonlocal calls
+        calls += 1
+        if calls > 2:
+            return await original_complete(candidate, request)
+        return ModelResponse(
+            model_used=candidate.model,
+            usage=TokenUsage(input_tokens=100, output_tokens=100),
+            usage_is_measured=True,
+            tool_calls=[
+                {
+                    "id": "question",
+                    "type": "function",
+                    "function": {
+                        "name": "request_input",
+                        "arguments": json.dumps(
+                            {
+                                "question": "How many carryover days are authorized?",
+                                "missing": ["carryover days"],
+                                "reason": "Policy does not specify the limit.",
+                            }
+                        ),
+                    },
+                }
+            ],
+        )
+
+    monkeypatch.setattr(provider, "complete", complete)
+    files = (await client.post("/api/v1/source-files/mock?workflow=document_review")).json()[
+        "items"
+    ]
+    task = await create(client, [files[0]["id"]], mode="mock")
+    waiting = await run(client, task)
+    assert waiting["status"] == "waiting_for_input", waiting
+    before = (await client.get(f"/api/v1/tasks/{task['id']}/sources")).json()
+    answer = {
+        "clarification": "HR authorizes carryover of 3 days.",
+        "question_sha256": before["question_sha256"],
+    }
+    path = f"/api/v1/tasks/{task['id']}/source-inputs"
+    foreign = await client.post(
+        path,
+        json=answer,
+        headers={"x-organization-id": other_tenant.organization_id, "Idempotency-Key": "foreign"},
+    )
+    assert foreign.status_code == 404, foreign.text
+    stale = await client.post(
+        path, json={**answer, "question_sha256": "0" * 64}, headers={"Idempotency-Key": "stale"}
+    )
+    assert stale.status_code == 409, stale.text
+    responses = await asyncio.gather(
+        *[
+            client.post(path, json=answer, headers={"Idempotency-Key": "answer-once"})
+            for _ in range(2)
+        ]
+    )
+    assert all(response.status_code == 200 for response in responses), [r.text for r in responses]
+    assert sum(bool(r.json().get("idempotent_replay")) for r in responses) == 1
+    duplicate = await client.post(path, json=answer, headers={"Idempotency-Key": "another-answer"})
+    assert duplicate.status_code == 409
+    after = (await client.get(f"/api/v1/tasks/{task['id']}/sources")).json()
+    assert after["manifest"] == before["manifest"]
+    assert after["requested_input"] is None
+    detail = (await client.get(f"/api/v1/tasks/{task['id']}")).json()
+    assert len(detail["input"]["clarifications"]) == 1
+    assert detail["input"]["clarifications"][0]["question"] == before["requested_input"]
+    repeated = await run(client, detail)
+    assert repeated["status"] == "waiting_for_input", repeated
+    current = (await client.get(f"/api/v1/tasks/{task['id']}/sources")).json()
+    assert current["requested_input"] == before["requested_input"]
+    assert current["question_sha256"] != before["question_sha256"]
+    old_answer = await client.post(
+        path, json=answer, headers={"Idempotency-Key": "old-token-new-key"}
+    )
+    assert old_answer.status_code == 409, old_answer.text
+    current_answer = {**answer, "question_sha256": current["question_sha256"]}
+    accepted = await client.post(
+        path, json=current_answer, headers={"Idempotency-Key": "second-answer"}
+    )
+    assert accepted.status_code == 200, accepted.text
+    completed = await run(client, accepted.json())
+    assert completed["status"] == "completed", completed
+    assert len(completed["input"]["clarifications"]) == 2
+    assert answer["clarification"] in provider.calls[-1].prompt
+
+
+async def test_source_supplement_requires_human(source_client, tenant, monkeypatch):
+    from ai_orchestrator.domain.contracts import Actor
+    from ai_orchestrator.domain.enums import ActorType
+    from ai_orchestrator.security.auth import Principal
+
+    client, _ = source_client
+
+    async def service_principal(request):
+        return Principal(
+            actor=Actor(
+                id="service", kind=ActorType.SERVICE, organization_id=tenant.organization_id
+            ),
+            is_service=True,
+        )
+
+    monkeypatch.setattr("ai_orchestrator.api.deps.authenticate", service_principal)
+    response = await client.post(
+        "/api/v1/tasks/unknown/source-inputs",
+        json={"clarification": "data", "question_sha256": "0" * 64},
+        headers={"Idempotency-Key": "service"},
+    )
+    assert response.status_code == 403
+
+
+async def test_sales_sop_contract_guidance_exports_and_revision_survive(source_client, tenant):
+    client, provider = source_client
+    from ai_orchestrator.application.playbook import by_code
+
+    sop = by_code("ONX-FO-BD-SOP-001")
+    files = (await client.post("/api/v1/source-files/mock?workflow=document_review")).json()[
+        "items"
+    ]
+    goal = "Keep this original request: qualify the opportunity and provide its risk analysis."
+    sales_requirements = {
+        "required_crm_fields": ["opportunity_name", "budget"],
+        "crm_field_scopes": {"opportunity_name": "official_sop", "budget": "operator_test"},
+        "screening_scopes": {"source readable": "operator_test"},
+        "screening_criteria": ["source readable"],
+        "rubric": [
+            {"criterion": "commercial fit", "max_points": 50},
+            {"criterion": "delivery readiness", "max_points": 50},
+        ],
+        "threshold": 70,
+        "threshold_scope": "operator_test",
+        "official_rules": ["Certification is required before any award"],
+        "operator_rules": ["Trial discount applies to this campaign only"],
+        "confirmed_by": "Sales Director",
+    }
+    created = await client.post(
+        "/api/v1/source-workflows",
+        json={
+            "title": "Sales SOP test",
+            "goal": goal,
+            "workflow": "document_review",
+            "sop_code": sop.code,
+            "sales_requirements": sales_requirements,
+            "selection": {"mode": "mock", "file_ids": [files[0]["id"]]},
+        },
+    )
+    assert created.status_code == 201, created.text
+    original = created.json()
+    assert original["goal"] == goal
+    assert original["input"]["sop_guidance"]["control_point"] == sop.control_point
+    assert original["input"]["sales_requirements"] == sales_requirements
+    completed = await run(client, original)
+    assert completed["status"] == "completed", completed
+    assert set(completed["output"]["deliverables"]) == set(sop.required)
+    assert completed["output"]["score_analysis"]["verification"] == "verified"
+    assert goal in provider.calls[-1].prompt
+    assert sop.control_point in provider.calls[-1].prompt
+    artifacts = (await client.get(f"/api/v1/tasks/{original['id']}/artifacts")).json()["items"]
+    markdown = next(artifact for artifact in artifacts if artifact["format"] == "md")
+    downloaded = await client.get(f"/api/v1/source-artifacts/{markdown['id']}/download")
+    assert downloaded.status_code == 200
+    assert "SCRIPTED deliverable opportunity_record" in downloaded.text
+    revised = await client.post(
+        f"/api/v1/tasks/{original['id']}/source-revisions",
+        json={
+            "selection": {"mode": "mock", "file_ids": [files[0]["id"]]},
+            "reason": "Clarify the risk analysis without changing the source evidence.",
+        },
+        headers={"Idempotency-Key": "sop-revision"},
+    )
+    assert revised.status_code == 201, revised.text
+    revision = revised.json()
+    if "task" in revision:
+        revision = revision["task"]
+    detail = (await client.get(f"/api/v1/tasks/{revision['id']}")).json()
+    assert detail["goal"] == goal
+    for key in ("sop_code", "sop_keys", "sop_guidance", "sales_requirements"):
+        assert detail["input"][key] == original["input"][key]
+    from ai_orchestrator.persistence.models import Task
+
+    async with tenant.db.tenant_session(tenant.organization_id) as session:
+        original_task = await session.get(Task, original["id"])
+        revised_task = await session.get(Task, detail["id"])
+        assert revised_task.expected_output_schema == original_task.expected_output_schema
+    assert (await run(client, detail))["status"] == "completed"
+
+
+async def test_sales_create_replays_legacy_scope_fingerprint_without_duplicate(
+    source_client, tenant
+):
+    from ai_orchestrator.api.deps import request_hash
+    from ai_orchestrator.domain.ids import make_id
+    from ai_orchestrator.persistence.models import IdempotencyRecord
+
+    client, provider = source_client
+    files = (await client.post("/api/v1/source-files/mock")).json()["items"]
+    # This is the exact pre-scope-map normalized payload: existing nullable
+    # threshold is deliberately present, whereas the two new keys are absent.
+    requirements = {
+        "required_crm_fields": ["client"],
+        "screening_criteria": ["written budget"],
+        "rubric": [{"criterion": "fit", "max_points": 100}],
+        "threshold": None,
+        "threshold_scope": "operator_test",
+        "official_rules": [],
+        "operator_rules": [],
+        "confirmed_by": "Sales Director",
+    }
+    payload = {
+        "title": "Legacy Sales scope replay",
+        "goal": "Qualify the opportunity without inventing a decision threshold.",
+        "workflow": "document_review",
+        "selection": {"mode": "mock", "file_ids": [files[0]["id"]]},
+        "owner_agent_id": None,
+        "sop_code": "ONX-FO-BD-SOP-001",
+        "sales_requirements": requirements,
+    }
+    created = await client.post("/api/v1/source-workflows", json=payload)
+    assert created.status_code == 201, created.text
+    original = created.json()
+    assert original["input"]["sales_requirements"] == requirements
+    key = "legacy-sales-scope-" + tenant.organization_id
+    async with tenant.db.tenant_session(tenant.organization_id) as session:
+        session.add(
+            IdempotencyRecord(
+                id=make_id("idem"),
+                organization_id=tenant.organization_id,
+                idempotency_key=key,
+                operation="source_workflow",
+                request_hash=request_hash(payload),
+                resource_id=original["id"],
+                response_body=original,
+            )
+        )
+        before = await session.scalar(
+            text("SELECT count(*) FROM tasks WHERE organization_id=:org"),
+            {"org": tenant.organization_id},
+        )
+    replay = await client.post(
+        "/api/v1/source-workflows", json=payload, headers={"Idempotency-Key": key}
+    )
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["idempotent_replay"] is True
+    assert replay.json()["id"] == original["id"]
+    changed = {
+        **requirements,
+        "crm_field_scopes": {"client": "operator_test"},
+        "screening_scopes": {"written budget": "operator_test"},
+    }
+    conflict = await client.post(
+        "/api/v1/source-workflows",
+        json={**payload, "sales_requirements": changed},
+        headers={"Idempotency-Key": key},
+    )
+    assert conflict.status_code == 409, conflict.text
+    async with tenant.db.tenant_session(tenant.organization_id) as session:
+        after = await session.scalar(
+            text("SELECT count(*) FROM tasks WHERE organization_id=:org"),
+            {"org": tenant.organization_id},
+        )
+    assert after == before
     assert provider.calls == []

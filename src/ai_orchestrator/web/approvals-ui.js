@@ -5,7 +5,11 @@ window.ApprovalsUI = (() => {
   const active = () => parseHash().name === 'approval' || (parseHash().name === 'work' && parseHash().arg === 'approvals');
   const live = a => a.actionable !== false && !a.expired;
   const actionButton = (a, action, label, variant='secondary') => UI.button({label,variant,size:'sm'}).replace('<button ',`<button data-do="${action}" data-id="${esc(a.approval_id || a.id)}" `);
+  const reviewOnly = a => a?.review_only === true || a?.action_payload?.review_only === true;
   function actions(a) {
+    if (reviewOnly(a)) {
+      return actionButton(a,'approve',L('Approve draft','Duyệt bản nháp'),'primary') + actionButton(a,'reject',L('Request changes','Yêu cầu sửa'),'danger');
+    }
     return actionButton(a,'approve',tr('appr.approve','Approve'),'primary') + actionButton(a,'ask',L('Ask for information','Hỏi thêm thông tin')) + actionButton(a,'reject',tr('appr.reject','Reject'),'danger');
   }
   function render() {
@@ -53,9 +57,10 @@ window.ApprovalsUI = (() => {
   }
   function confirm(id, action) {
     const a=state.inbox.find(a=>a.approval_id===id) || (detailRecord?.id===id ? detailRecord : null);
-    const title=action==='approve'?L('Approve request','Chấp thuận yêu cầu'):action==='reject'?L('Reject request','Từ chối yêu cầu'):L('Ask for information','Hỏi thêm thông tin');
+    const isReview = reviewOnly(a);
+    const title=action==='approve'?(isReview?L('Approve this draft','Duyệt bản nháp này'):L('Approve request','Chấp thuận yêu cầu')):action==='reject'?(isReview?L('Request changes','Yêu cầu sửa'):L('Reject request','Từ chối yêu cầu')):L('Ask for information','Hỏi thêm thông tin');
     const context=a?.task_title || a?.action_type || id;
-    UI.dialog({title,description:context,content:`${UI.copyId(id)}${action==='reject'?UI.textarea({label:L('Reason for rejection','Lý do từ chối'),name:'approval-note',required:true}):''}${action==='ask'?UI.textarea({label:L('What needs clarification?','Cần làm rõ điều gì?'),name:'approval-question',required:true}):UI.callout({title:L('Decision will be recorded','Quyết định sẽ được ghi nhận'),description:action==='approve'?L('The agent may continue after the server validates this approval.','Agent có thể tiếp tục sau khi hệ thống kiểm tra phê duyệt.'):L('This request will be rejected. Review the draft before confirming.','Yêu cầu sẽ bị từ chối. Xem bản dự thảo trước khi xác nhận.'),status:action==='approve'?'info':'warning'})}`,confirmLabel:title,onConfirm:async dialog=>{
+    UI.dialog({title,description:context,content:`${UI.copyId(id)}${action==='reject'?UI.textarea({label:isReview?L('What must change?','Cần sửa gì?'):L('Reason for rejection','Lý do từ chối'),name:'approval-note',required:true}):''}${action==='ask'?UI.textarea({label:L('What needs clarification?','Cần làm rõ điều gì?'),name:'approval-question',required:true}):UI.callout({title:L('Decision will be recorded','Quyết định sẽ được ghi nhận'),description:action==='approve'?(isReview?L('The exact draft will be finalized without another model call.','Bản nháp này sẽ được chốt, không gọi model lần nữa.'):L('The agent may continue after the server validates this approval.','Agent có thể tiếp tục sau khi hệ thống kiểm tra phê duyệt.')):(isReview?L('The old draft stays unchanged. The next attempt is a new source revision.','Bản nháp cũ giữ nguyên. Lần sửa tiếp theo là một phiên bản nguồn mới.'):L('This request will be rejected. Review the draft before confirming.','Yêu cầu sẽ bị từ chối. Xem bản dự thảo trước khi xác nhận.')),status:action==='approve'?'info':'warning'})}`,confirmLabel:title,onConfirm:async dialog=>{
       let extra={};
       if(action==='ask') {const field=dialog.querySelector('textarea');if(!field.value.trim()){field.focus();throw new Error(L('Enter a question before sending.','Nhập câu hỏi trước khi gửi.'));}extra={needs_information:true,note:field.value.trim()};}
       if(action==='reject') {const field=dialog.querySelector('textarea');if(!field.value.trim()){field.focus();throw new Error(L('Enter a reason before rejecting.','Nhập lý do trước khi từ chối.'));}extra={note:field.value.trim()};}

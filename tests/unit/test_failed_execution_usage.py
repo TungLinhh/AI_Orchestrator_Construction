@@ -50,6 +50,10 @@ def _response(
             output_tokens=output_tokens,
             reasoning_tokens=reasoning_tokens,
         ),
+        # Scripted by construction: this fixture stands in for an adapter whose
+        # counts are known, so it opts in to the measured-usage contract instead
+        # of relying on "no verdict means free".
+        usage_is_measured=True,
         cost_usd=Money(cost),
         model_used=model,
         provider="fake",

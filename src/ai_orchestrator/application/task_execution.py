@@ -35,12 +35,14 @@ from ai_orchestrator.agent_runtime.context import (
     ContextBuilderInput,
     actor_for_agent,
 )
+from ai_orchestrator.application.budget_admission import BudgetAdmissionLedger
 from ai_orchestrator.application.delegation_executor import (
     DelegationExecutor,
     DelegationOutcome,
 )
 from ai_orchestrator.application.peer_consultation import ConsultationLedger
 from ai_orchestrator.audit import AuditService
+from ai_orchestrator.domain.admission import bounded_physical_calls
 from ai_orchestrator.domain.authority import (
     AuthorityAction,
     AuthorityGrant,
@@ -89,7 +91,19 @@ from ai_orchestrator.domain.output_contract import (
     repair_from_text,
 )
 from ai_orchestrator.domain.procedure import describe
+from ai_orchestrator.domain.rfq_source import (
+    SourceFactsError,
+    model_output_schema,
+    rfq_goal_from_snapshot,
+)
+from ai_orchestrator.domain.source_composition import (
+    compose_source_output,
+    is_rfq_snapshot,
+    source_facts_problem,
+)
 from ai_orchestrator.domain.state_machines import Transition
+from ai_orchestrator.domain.task_information import InformationScope, information_scope
+from ai_orchestrator.domain.template_source import is_template_schema, template_goal
 from ai_orchestrator.persistence.models import (
     Agent,
     AgentDefinition,
@@ -110,6 +124,7 @@ from ai_orchestrator.persistence.repositories.task import (
     ExecutionRepository,
     TaskRepository,
 )
+from ai_orchestrator.persistence.sources import SourceManifest
 from ai_orchestrator.telemetry.logging import get_logger
 from ai_orchestrator.tools.registry import ToolResult
 
@@ -452,6 +467,18 @@ class TaskExecutionService:
         runtime = self._runtime
         started = time.monotonic()
         task = await self._tasks.get(task_id)
+        scopes = (information_scope(task.input or {}), information_scope(input_override or {}))
+        self._active_information_scope = (
+            InformationScope.PROVIDED_INPUT_ONLY
+            if InformationScope.PROVIDED_INPUT_ONLY in scopes
+            else InformationScope.AUTHORIZED_CONTEXT
+        )
+
+        if task.status == TaskStatus.NEEDS_CHANGES.value:
+            raise PreconditionError(
+                "This draft was sent back for changes; create a source revision instead "
+                "of re-running the old task"
+            )
 
         if task.input.get("workflow_revision_for"):
             raise PreconditionError("Apply campaign revisions through their human review")
@@ -522,6 +549,21 @@ class TaskExecutionService:
                     review.action_payload or {},
                 )
                 task = await self._tasks.transition(task_id, Transition.APPROVAL_GRANTED)
+                if (review.action_payload or {}).get("review_only") is True:
+                    # Approval of a review-only draft is the final decision.
+                    # A second model call would let an approved artifact change
+                    # after its hash was accepted, which is exactly what the
+                    # review gate exists to prevent.
+                    approved_output = (review.action_payload or {}).get("output")
+                    if isinstance(approved_output, dict) and approved_output:
+                        task = await self._tasks.set_output(task_id, approved_output)
+                    task = await self._tasks.transition(task_id, Transition.COMPLETE)
+                    task.last_error = None
+                    return ExecutionOutcome(
+                        task_id=task.id,
+                        status=TaskStatus.COMPLETED,
+                        summary="Bản nháp đã được người duyệt chấp nhận; không chạy lại model.",
+                    )
             elif review is not None and review.status == "rejected":
                 task = await self._tasks.transition(
                     task_id,
@@ -562,7 +604,20 @@ class TaskExecutionService:
             return await self._fail(task, exc.message, "planning_error")
 
         source_context = None
-        if task.input.get("source_workflow"):
+        source_workflow = bool(task.input.get("source_workflow"))
+        template_source = is_template_schema(
+            ((task.input or {}).get("source_facts") or {}).get("schema")
+        ) and bool(
+            await self._session.scalar(
+                select(SourceManifest.id)
+                .where(
+                    SourceManifest.organization_id == self._org,
+                    SourceManifest.task_id == task_id,
+                )
+                .limit(1)
+            )
+        )
+        if source_workflow or template_source:
             from ai_orchestrator.agent_runtime.source_document import SourceDocumentRuntime
             from ai_orchestrator.application.model_profiles import build_tenant_gateway
             from ai_orchestrator.application.source_intake import SourceIntake
@@ -597,15 +652,61 @@ class TaskExecutionService:
                 )
             if task.status == "waiting_for_input":
                 task = await self._tasks.transition(task_id, Transition.PROVIDE_INPUT)
-            assert source_context is not None
-            gateway = await build_tenant_gateway(self._org, session=self._session)
-            runtime = SourceDocumentRuntime(gateway, source_context)
+            if source_workflow:
+                assert source_context is not None
+                gateway = await build_tenant_gateway(self._org, session=self._session)
+                runtime = SourceDocumentRuntime(gateway, source_context)
+            else:
+                # A template keeps its declared output contract and its normal
+                # runtime. The attached source text is injected into the agent
+                # input below instead of replacing the contract with a report.
+                assert source_context is not None
+
+        # A structured source snapshot is checked before any provider is
+        # contacted. Missing or altered facts pause the task with a question;
+        # they never become a prompt for the model to invent a value. This also
+        # keeps a stale snapshot from spending an inference call.
+        if task.input.get("source_facts"):
+            problem = source_facts_problem(task.input["source_facts"])
+            if problem:
+                if task.status in {TaskStatus.CREATED.value, TaskStatus.QUEUED.value}:
+                    task = await self._tasks.transition(task_id, Transition.ASSIGN)
+                if task.status == TaskStatus.BLOCKED.value:
+                    task = await self._tasks.transition(task_id, Transition.UNBLOCK)
+                if task.status in {
+                    TaskStatus.ASSIGNED.value,
+                    TaskStatus.RUNNING.value,
+                }:
+                    task = await self._tasks.transition(task_id, Transition.REQUEST_INPUT)
+                await self._tasks.set_output(
+                    task.id,
+                    {
+                        "request_input": {
+                            "question": problem,
+                            "missing": ["source_facts"],
+                        }
+                    },
+                )
+                task.last_error = problem[:20_000]
+                return ExecutionOutcome(
+                    task_id=task.id,
+                    status=TaskStatus.WAITING_FOR_INPUT,
+                    summary=problem,
+                )
 
         # --- state ---------------------------------------------------------
         if task.status in {TaskStatus.CREATED.value, TaskStatus.QUEUED.value}:
             task = await self._tasks.transition(task_id, Transition.ASSIGN)
         if task.status == TaskStatus.ASSIGNED.value:
             task = await self._tasks.transition(task_id, Transition.BEGIN_WORK)
+
+        # Fixed templates need no reasoning pass.
+        # Their artifact is composed from the confirmed snapshot in _finish;
+        # calling a provider here would spend quota on an output we discard.
+        if is_template_schema(((task.input or {}).get("source_facts") or {}).get("schema")):
+            from ai_orchestrator.agent_runtime.template import SourceTemplateRuntime
+
+            runtime = SourceTemplateRuntime()
 
         # Durable entrypoints commit this claim before calling the runtime, and
         # renew it on a separate session. Transaction-scoped callers remain
@@ -621,18 +722,48 @@ class TaskExecutionService:
             input_hash=task.fingerprint,
         )
 
+        # The durable ledger for this task's lifetime. Its budget row is created
+        # once and then reused by every retry/resume, so a new execution hydrates
+        # the existing spent+reserved instead of re-granting the ceiling.
+        campaign_id, campaign_cap = self._physical_call_campaign(task)
+        admission_ledger = BudgetAdmissionLedger(
+            session=self._session,
+            organization_id=self._org,
+            task_id=str(task.id),
+            execution_id=str(execution.id),
+            max_physical_calls=self._physical_call_cap(task),
+            campaign_id=campaign_id,
+            max_campaign_calls=campaign_cap,
+        )
+
         # --- budget --------------------------------------------------------
         budget = BudgetState(
             max_tokens=task.budget_limit_tokens or self._token_limit(),
             max_cost_usd=Money(str(task.budget_limit_usd or self._cost_limit())),
         )
+        snapshot = await admission_ledger.ensure_budget(
+            max_tokens=budget.max_tokens, max_cost_usd=budget.max_cost_usd
+        )
+        # The durable row is the authority: an existing row wins over the values
+        # this execution would have granted, and its holds are visible before the
+        # first model call.
+        budget.max_tokens = snapshot.max_tokens
+        budget.max_cost_usd = snapshot.max_cost_usd
+        budget.spent_tokens = snapshot.spent_tokens
+        budget.spent_cost_usd = snapshot.spent_cost_usd
+        budget.reserved_tokens = snapshot.reserved_tokens
+        budget.reserved_cost_usd = snapshot.reserved_cost_usd
 
         # --- context -------------------------------------------------------
         try:
             # Reports from below are added to what the caller retrieved, and
             # never replace it: a caller's own context is something it asked for,
             # and a child's report is something it did not.
-            child_reports = await self._reports_from_children(task)
+            child_reports = (
+                []
+                if self._active_information_scope == InformationScope.PROVIDED_INPUT_ONLY
+                else await self._reports_from_children(task)
+            )
             context = await self._build_context(
                 task,
                 resolved,
@@ -667,6 +798,14 @@ class TaskExecutionService:
                 update={"data_classification": DataClassification(source_context["classification"])}
             )
 
+        # Share this execution's mutable admission ledger with the runtime. The
+        # gateway reserves against it before every physical model submission, so
+        # retries and fallbacks draw on one ceiling instead of each being handed
+        # the full task budget again.
+        context = context.model_copy(
+            update={"budget_state": budget, "budget_admission": admission_ledger}
+        )
+
         # --- run -----------------------------------------------------------
         # The context is held for the duration of the run so the tool executor
         # can see what the agent is authorised to do. A closure has nowhere else
@@ -692,6 +831,15 @@ class TaskExecutionService:
         # answer it for the tool path.
         self._active_source_agent_id = str(resolved.agent.id)
         agent_task = self._to_agent_task(task, input_override, execution_id=str(execution.id))
+        if template_source and source_context is not None:
+            # The normal runtime serialises ``AgentTask.input`` into the prompt.
+            # Put the attached evidence there, bounded, so an attached CV or
+            # policy actually changes what the model reads without replacing the
+            # template's declared output contract with a report schema.
+            attached = self._attached_source_context(source_context)
+            agent_task = agent_task.model_copy(
+                update={"input": {**agent_task.input, "attached_sources": attached}}
+            )
         # **Read the ids now, not inside the callback.**
         #
         # The model call takes tens of seconds. If anything expires this row in the
@@ -758,7 +906,6 @@ class TaskExecutionService:
             context,
             result,
             execution_id,
-            budget,
             started,
             source_context=source_context,
             runtime_name=runtime.name,
@@ -843,22 +990,51 @@ class TaskExecutionService:
         self._tool_calls += 1
         if self._execution_checkpoint:
             await self._execution_checkpoint(str(self._active_execution_id))
-        invocation = await gateway.invoke(
-            actor=context.actor,
-            tool_name=tool_name,
-            arguments=arguments,
-            organization_id=str(context.organization_id),
-            task_id=str(context.task.task_id),
-            execution_id=str(context.task.execution_id),
-            autonomy_level=context.autonomy_level,
-            run_mode=context.run_mode,
-            context_attributes={
-                "delegate": self._make_delegate(context),
-                "ask_peer": self._make_ask(context),
-                "read_tenant_sql": self._make_tenant_reader(context),
-                "a2a_call": self._make_a2a_caller(),
-            },
+        provided_only = (
+            getattr(self, "_active_information_scope", None) == InformationScope.PROVIDED_INPUT_ONLY
+            or information_scope(context.task.input) == InformationScope.PROVIDED_INPUT_ONLY
         )
+        if provided_only and tool_name != "calculator":
+            from ai_orchestrator.tools.gateway import ToolGateResult, ToolInvocation
+            from ai_orchestrator.tools.registry import input_hash
+
+            invocation = ToolInvocation(
+                tool_name=tool_name,
+                agent_id=str(context.actor.id),
+                task_id=str(context.task.task_id),
+                execution_id=str(context.task.execution_id),
+                organization_id=str(context.organization_id),
+                arguments_hash=input_hash(arguments),
+                gate=ToolGateResult(
+                    allowed=False,
+                    decision=None,
+                    reason="Task scope permits only supplied inputs and calculator",
+                    rule_id="TASK_INFORMATION_SCOPE",
+                ),
+                result=ToolResult.failure(
+                    "TASK_INFORMATION_SCOPE",
+                    "Task scope permits only supplied inputs and calculator",
+                ),
+            )
+        else:
+            invocation = await gateway.invoke(
+                actor=context.actor,
+                tool_name=tool_name,
+                arguments=arguments,
+                organization_id=str(context.organization_id),
+                task_id=str(context.task.task_id),
+                execution_id=str(context.task.execution_id),
+                autonomy_level=context.autonomy_level,
+                run_mode=context.run_mode,
+                context_attributes={}
+                if provided_only
+                else {
+                    "delegate": self._make_delegate(context),
+                    "ask_peer": self._make_ask(context),
+                    "read_tenant_sql": self._make_tenant_reader(context),
+                    "a2a_call": self._make_a2a_caller(),
+                },
+            )
         await self._record_tool_call(
             context=context,
             tool_name=tool_name,
@@ -1099,6 +1275,7 @@ class TaskExecutionService:
         resolved: ResolvedAgent,
         result: Any,
         execution_id: str | None,
+        review_only: bool = False,
     ) -> str | None:
         """Put a real request in front of a real person, or say why not.
 
@@ -1126,6 +1303,9 @@ class TaskExecutionService:
                 "summary": what,
                 "output": copy.deepcopy(dict(result.output or {})),
                 "proposed_actions": list(result.follow_up_actions or []),
+                # A review-only approval finalizes the draft. It does not grant
+                # permission to run the same task again.
+                "review_only": bool(review_only),
             },
             # The agent that asked, not the person who will answer. An approval
             # whose requester is the platform is an approval nobody could audit.
@@ -1135,6 +1315,10 @@ class TaskExecutionService:
             reason=what,
             task_id=str(task.id),
             execution_id=execution_id,
+            # A draft review is a reading task, not a same-hour operational
+            # decision. Give a person a working week; an expired review is still
+            # recoverable below, but it should not become the normal path.
+            ttl_seconds=7 * 24 * 3600 if review_only else 3600,
         )
         approvals = ApprovalService(self._session, self._org)
         try:
@@ -1934,11 +2118,16 @@ class TaskExecutionService:
         profile. A binding the role does not permit is dropped here, so a
         misconfigured grant cannot widen an agent's reach.
         """
+        provided_only = (
+            information_scope(task.input or {}) == InformationScope.PROVIDED_INPUT_ONLY
+            or getattr(self, "_active_information_scope", None)
+            == InformationScope.PROVIDED_INPUT_ONLY
+        )
         tool_bindings = await self._capabilities.tool_bindings_for(resolved.agent.id)
         tool_contracts: list[ToolContract] = []
         for binding in tool_bindings:
             contract = await self._contract_for_binding(binding)
-            if contract is None:
+            if contract is None or (provided_only and contract.name != "calculator"):
                 continue
             # Narrowest-wins. The binding stores a `RiskLevel` (a severity) and
             # the tool carries a `ToolRisk` (a classification), so the ceiling is
@@ -1978,8 +2167,8 @@ class TaskExecutionService:
             max_classification=DataClassification.INTERNAL,
         )
 
-        roster = await self._delegate_roster(resolved)
-        delegate_options = await self._delegate_options(resolved)
+        roster = () if provided_only else await self._delegate_roster(resolved)
+        delegate_options = () if provided_only else await self._delegate_options(resolved)
         approved_reviews = (
             (
                 await self._session.execute(
@@ -2034,8 +2223,8 @@ class TaskExecutionService:
                 org_unit_id=resolved.org_unit_id,
                 tools=tool_contracts,
                 skills=skill_contracts,
-                memory=memory_scope,
-                retrieved_context=list(retrieved_context),
+                memory=None if provided_only else memory_scope,
+                retrieved_context=[] if provided_only else list(retrieved_context),
                 max_tokens=task.budget_limit_tokens or self._token_limit(),
                 max_cost_usd=float(task.budget_limit_usd or self._cost_limit()),
                 max_runtime_s=self._runtime_limit(),
@@ -2113,21 +2302,92 @@ class TaskExecutionService:
         decision = response.decision
         usage = response.usage
         validation_error = getattr(response, "validation_error", None)
+        accounting = getattr(response, "accounting", None)
+
+        # The ledger records the *accounting* verdict, not a repaired number. A
+        # verified call writes its counts; a quarantined or unknown call writes
+        # NULL — never 0, because 0 is a claim that the call was free and the
+        # whole point is that we do not know. The nullable columns make the
+        # difference representable; `accounting_status` makes it legible.
+        if accounting is None:
+            if getattr(response, "usage_is_measured", False):
+                # A scripted/deterministic adapter's counts are known by
+                # construction. That is an explicit trust flag, not "no verdict
+                # therefore free".
+                accounting_status = "verified"
+                raw_usage = getattr(response, "raw_usage", None) or None
+                token_fields = {
+                    "input_tokens": usage.input_tokens if usage else None,
+                    "output_tokens": usage.output_tokens if usage else None,
+                    "reasoning_tokens": usage.reasoning_tokens if usage else None,
+                    "cache_read_tokens": usage.cache_read_tokens if usage else None,
+                }
+                cost_usd = float(response.cost_usd or 0)
+                estimated_cost_usd = cost_usd
+                cost_basis = "estimated"
+            else:
+                # No verdict and no explicit trust: the usage is unaccounted.
+                # Recording it as verified zero is the bug this table exists to
+                # make impossible.
+                accounting_status = "unknown"
+                raw_usage = getattr(response, "raw_usage", None) or None
+                token_fields = {
+                    "input_tokens": None,
+                    "output_tokens": None,
+                    "reasoning_tokens": None,
+                    "cache_read_tokens": None,
+                }
+                cost_usd = None
+                estimated_cost_usd = None
+                cost_basis = None
+        else:
+            accounting_status = accounting.status.value
+            raw_usage = accounting.raw_usage or None
+            verified = accounting.verified_usage
+            if verified is None:
+                token_fields = {
+                    "input_tokens": None,
+                    "output_tokens": None,
+                    "reasoning_tokens": None,
+                    "cache_read_tokens": None,
+                }
+                cost_usd = None
+                estimated_cost_usd = None
+                cost_basis = None
+            else:
+                token_fields = {
+                    "input_tokens": verified.input_tokens,
+                    "output_tokens": verified.output_tokens,
+                    "reasoning_tokens": verified.reasoning_tokens,
+                    "cache_read_tokens": verified.cache_read_tokens,
+                }
+                reported = accounting.reported_cost_usd
+                estimate = getattr(response, "estimated_cost_usd", None)
+                cost_usd = float(reported if reported is not None else response.cost_usd or 0)
+                estimated_cost_usd = float(estimate if estimate is not None else cost_usd)
+                cost_basis = "measured" if reported is not None else "estimated"
+
         self._session.add(
             ModelUsage(
                 id=str(ModelUsageId.create()),
                 organization_id=self._org,
                 task_id=task_id,
                 execution_id=execution_id,
+                submission_id=(
+                    response.admission.submission_id
+                    if getattr(response, "admission", None) is not None
+                    else None
+                ),
                 agent_id=agent_id,
                 model_profile=decision.profile if decision else "unknown",
                 provider=response.provider or "unknown",
                 model_used=response.model_used,
-                input_tokens=usage.input_tokens if usage else 0,
-                output_tokens=usage.output_tokens if usage else 0,
-                reasoning_tokens=usage.reasoning_tokens if usage else 0,
-                cache_read_tokens=usage.cache_read_tokens if usage else 0,
-                cost_usd=float(response.cost_usd or 0),
+                **token_fields,
+                cost_usd=cost_usd,
+                estimated_cost_usd=estimated_cost_usd,
+                cost_basis=cost_basis,
+                accounting_status=accounting_status,
+                raw_usage=raw_usage,
                 latency_ms=response.latency_ms,
                 routing_reason=decision.routing_reason if decision else "primary",
                 status="error"
@@ -2152,13 +2412,64 @@ class TaskExecutionService:
         context: AgentContext,
         result: AgentResult,
         execution_id: str,
-        budget: BudgetState,
         started: float,
         *,
         source_context: dict[str, Any] | None = None,
         runtime_name: str | None = None,
     ) -> ExecutionOutcome:
         export_failure_category: str | None = None
+        # Factual fields of a registered source snapshot are composed here, not
+        # copied from model prose. The model can still contribute a checklist,
+        # but it cannot change the item, quantity, address, dates or approval
+        # sequence that the snapshot owns.
+        if result.status is AgentResultStatus.COMPLETED:
+            try:
+                composed = compose_source_output(task.input or {}, result.output)
+            except SourceFactsError as exc:
+                result = result.model_copy(
+                    update={
+                        "status": AgentResultStatus.FAILED,
+                        "summary": str(exc),
+                        "error_code": "source_facts_invalid",
+                        "output": {},
+                    }
+                )
+            else:
+                if composed is not None:
+                    if composed.problems:
+                        result = result.model_copy(
+                            update={
+                                "status": AgentResultStatus.FAILED,
+                                "summary": "Nguồn không khớp sản phẩm cuối: "
+                                + "; ".join(composed.problems[:10]),
+                                "error_code": "source_facts_invalid",
+                                "output": composed.output,
+                            }
+                        )
+                    else:
+                        if composed.schema is not None:
+                            # The final contract must describe *this* source, not
+                            # the catalogue's original example. A quantity/date
+                            # revision would otherwise fail on a stale `const`.
+                            task.expected_output_schema = composed.schema
+                            self._accepted_output_schema = task.expected_output_schema
+                        result = result.model_copy(update={"output": composed.output})
+                        if (
+                            is_template_schema(
+                                ((task.input or {}).get("source_facts") or {}).get("schema")
+                            )
+                            and source_context is not None
+                        ):
+                            attached = self._attached_source_context(source_context)
+                            composed.output["source_provenance"]["attachment_manifest_sha256"] = (
+                                attached["manifest_sha256"]
+                            )
+                            composed.output["source_provenance"]["attachment_policy"] = (
+                                "Tệp đính kèm được giữ để người duyệt đối chiếu. Mẫu này chỉ dùng "
+                                "dữ kiện đã xác nhận, không tự trích xuất hoặc phân tích tệp; "
+                                "hãy cập nhật dữ kiện từ tệp trước khi xác nhận nguồn."
+                            )
+                            result = result.model_copy(update={"output": composed.output})
         if task.input.get("source_workflow") and result.status is AgentResultStatus.COMPLETED:
             from ai_orchestrator.application.source_intake import SourceIntake
 
@@ -2193,8 +2504,10 @@ class TaskExecutionService:
         duration_ms = int((time.monotonic() - started) * 1000)
         usage = result.usage
         cost = result.cost_usd or Money("0")
-        if usage:
-            budget.commit(usage, cost)
+        # No commit here: the gateway already settled each physical submission
+        # into this same `BudgetState` (verified calls commit, unknown/quarantined
+        # calls keep their hold). Committing `result.usage` again would count every
+        # token twice.
         if cost > 0 or (usage and usage.total):
             await self._tasks.record_spend(
                 task.id, tokens=usage.total if usage else 0, cost_usd=float(cost)
@@ -2486,6 +2799,40 @@ class TaskExecutionService:
                 if TaskStatus(task.status) is not TaskStatus.RUNNING:
                     task = await self._tasks.transition(task.id, Transition.BEGIN_WORK)
                 final_status = TaskStatus(task.status)
+            elif (task.input or {}).get("requires_human_review") is True or is_template_schema(
+                ((task.input or {}).get("source_facts") or {}).get("schema")
+            ):
+                # A template artifact is a draft. Valid JSON and a matching
+                # contract are not a person's approval; the run pauses with a
+                # review-only decision. Approving finalizes this exact payload
+                # without a second model call, and requesting changes opens a
+                # new source revision rather than rewriting the old artifact.
+                #
+                # The schema is checked as well as the flag. `requires_human_review`
+                # is stamped by the catalogue path, but a direct API caller could
+                # omit it while supplying a template snapshot; the gate must not
+                # depend on a client-supplied boolean.
+                task = await self._tasks.transition(task.id, Transition.REQUEST_APPROVAL)
+                final_status = TaskStatus(task.status)
+                result = result.model_copy(update={"status": AgentResultStatus.NEEDS_APPROVAL})
+                review_id = await self._open_approval(
+                    task=task,
+                    resolved=resolved,
+                    result=result,
+                    execution_id=execution_id,
+                    review_only=True,
+                )
+                if review_id:
+                    from ai_orchestrator.approvals.service import ApprovalService
+
+                    reviews = ApprovalService(self._session, self._org)
+                    review = await reviews.get(review_id)
+                    if review.status == "approved":
+                        await reviews.verify_payload(review_id, review.action_payload or {})
+                        task = await self._tasks.transition(task.id, Transition.APPROVAL_GRANTED)
+                        task = await self._tasks.transition(task.id, Transition.COMPLETE)
+                        final_status = TaskStatus.COMPLETED
+                        result = result.model_copy(update={"status": AgentResultStatus.COMPLETED})
             else:
                 task = await self._tasks.transition(task.id, Transition.COMPLETE)
                 final_status = TaskStatus(task.status)
@@ -2505,6 +2852,8 @@ class TaskExecutionService:
                 execution_id=execution_id,
             )
         elif result.status is AgentResultStatus.NEEDS_INPUT:
+            if result.output:
+                await self._tasks.set_output(task.id, result.output)
             task = await self._tasks.transition(task.id, Transition.REQUEST_INPUT)
             # Surface the question on task detail until a human supplies clarification.
             task.last_error = (result.summary or "Additional information is required.")[:20_000]
@@ -2687,7 +3036,10 @@ class TaskExecutionService:
                 )
             )
         ).one()
-        return int(row[0]), int(row[1]), int(row[2]), float(row[3])
+        # `func.coalesce` guarantees a value at runtime; mypy sees the nullable
+        # column through `func.sum` and cannot. A quarantined row contributes
+        # NULL and is therefore absent from the sum rather than counted as 0.
+        return int(row[0] or 0), int(row[1] or 0), int(row[2] or 0), float(row[3] or 0)
 
     async def _apply_failure_ledger(self, task: Task, execution_id: str) -> tuple[int, float]:
         """Converge a failed execution's counters up to its durable ledger.
@@ -2883,27 +3235,164 @@ class TaskExecutionService:
         the question.
         """
         payload = input_override if input_override is not None else (task.input or {})
+        if (
+            information_scope(task.input or {}) == InformationScope.PROVIDED_INPUT_ONLY
+            or information_scope(payload) == InformationScope.PROVIDED_INPUT_ONLY
+        ):
+            payload = {**payload, "information_scope": InformationScope.PROVIDED_INPUT_ONLY.value}
         if task.task_type == "coordination" and not task.parent_task_id:
             return {k: v for k, v in payload.items() if k != "brief"}
         return dict(payload)
+
+    @staticmethod
+    def _attached_source_context(
+        source_context: dict[str, Any], *, limit: int = 40_000
+    ) -> dict[str, Any]:
+        """Bounded source text for the prompt, never a replacement contract.
+
+        The manifest already hashes each file; this projection keeps enough text
+        for the model to use it while capping what one attachment can add to the
+        context window. Truncation is stated in the payload rather than hidden.
+        """
+        manifest = source_context.get("manifest") or {}
+        remaining = limit
+        files: list[dict[str, Any]] = []
+        for source in source_context.get("sources") or []:
+            if remaining <= 0:
+                break
+            parts: list[str] = []
+            for segment in source.get("segments") or []:
+                if isinstance(segment, dict):
+                    text = segment.get("text")
+                    if isinstance(text, str) and text.strip():
+                        parts.append(text.strip())
+                elif isinstance(segment, str) and segment.strip():
+                    parts.append(segment.strip())
+            text = "\n\n".join(parts)
+            if not text:
+                continue
+            clipped = text[:remaining]
+            files.append(
+                {
+                    "filename": source.get("filename"),
+                    "text": clipped,
+                    "truncated": len(clipped) < len(text),
+                }
+            )
+            remaining -= len(clipped)
+        return {
+            "manifest_sha256": manifest.get("sha256"),
+            "files": files,
+            "truncated": remaining <= 0,
+            "note": "Nguồn đính kèm là bằng chứng; dữ kiện nguồn đã xác nhận vẫn là nguồn sự thật.",
+        }
 
     def _to_agent_task(
         self, task: Task, input_override: dict[str, Any] | None = None, *, execution_id: str
     ) -> Any:
         from ai_orchestrator.domain.contracts import AgentTask
 
+        model_schema = task.expected_output_schema
+        goal = task.goal
+        snapshot = task.input.get("source_facts") if isinstance(task.input, dict) else None
+        if isinstance(snapshot, dict) and is_rfq_snapshot(snapshot):
+            # Source-owned fields are not the model's to answer. Passing the
+            # full final contract here made PydanticAI reject a wrong item
+            # before `_finish` could compose the real one. The final contract
+            # is still enforced against the composed artifact below.
+            model_schema = model_output_schema(model_schema) or model_schema
+            try:
+                goal = rfq_goal_from_snapshot(snapshot)
+            except SourceFactsError:
+                # `execute_task` already refuses an unsupported snapshot;
+                # leaving the stored goal here cannot make an artifact.
+                goal = task.goal
+        elif isinstance(snapshot, dict) and is_template_schema(snapshot.get("schema")):
+            # The template keeps its declared artifact contract; the model is
+            # asked for the same fields but reads the confirmed facts, not the
+            # catalogue's old prose.
+            try:
+                goal = template_goal(snapshot)
+            except SourceFactsError:
+                goal = task.goal
         return AgentTask(
             task_id=TaskId(task.id),
             organization_id=OrganizationId(self._org),
-            goal=task.goal,
+            goal=goal,
             task_type=TaskType(task.task_type),
             execution_id=ExecutionId(execution_id),
             deadline=task.deadline_at,
             input=self._input_the_agent_sees(task, input_override),
             constraints=task.constraints,
-            expected_output_schema=task.expected_output_schema,
+            expected_output_schema=model_schema,
             parent_task_id=TaskId(task.parent_task_id) if task.parent_task_id else None,
         )
+
+    @staticmethod
+    def _physical_call_cap(task: Task) -> int | None:
+        """The durable call ceiling carried by an acceptance task, if any.
+
+        It is read from the task input so every retry, fallback and resumed
+        execution of the same task uses the same number. The admission ledger
+        counts reserve rows, which survive a restart and are written before the
+        POST, so the cap+1 submission is refused before it reaches the network.
+        """
+        raw = (task.input or {}).get("physical_call_cap")
+        if is_rfq_snapshot((task.input or {}).get("source_facts")):
+            # Creation, scenario launch and revision stamp this value from the
+            # operator's settings. At execution it is clamped to the live
+            # ceiling: a changed setting may tighten the limit, and no stored or
+            # client-supplied value can raise it. Null/bool/negative/string and
+            # over-cap values therefore cannot remove the cap.
+            from ai_orchestrator.config.settings import get_settings
+
+            return bounded_physical_calls(raw, get_settings().procurement_rfq_physical_call_cap)
+        if raw is None:
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            return None
+        return min(raw, 50)
+
+    @staticmethod
+    def _physical_call_campaign(task: Task) -> tuple[str | None, int | None]:
+        """The durable campaign envelope stamped by the server, if any.
+
+        A revision copies the original task's envelope, so a new task cannot
+        start a fresh campaign by being created later. The live settings are
+        only a fallback for a structured task created before this field existed;
+        they never overwrite a durable plan while a retry or restart runs.
+        """
+        if not is_rfq_snapshot((task.input or {}).get("source_facts")):
+            return None, None
+        raw_id = (task.input or {}).get("physical_call_campaign")
+        raw_cap = (task.input or {}).get("physical_campaign_call_cap")
+        if raw_id is not None or raw_cap is not None:
+            campaign_id = raw_id.strip() if isinstance(raw_id, str) else ""
+            if (
+                not campaign_id
+                or isinstance(raw_cap, bool)
+                or not isinstance(raw_cap, int)
+                or raw_cap < 1
+            ):
+                raise PreconditionError(
+                    "RFQ campaign configuration is incomplete: both the campaign id "
+                    "and a positive campaign physical-call cap are required"
+                )
+            return campaign_id, raw_cap
+
+        from ai_orchestrator.config.settings import get_settings
+
+        settings = get_settings()
+        campaign_id = settings.procurement_rfq_campaign_id.strip()
+        campaign_cap = int(settings.procurement_rfq_campaign_physical_call_cap)
+        if not campaign_id and campaign_cap <= 0:
+            return None, None
+        if not campaign_id or campaign_cap <= 0:
+            raise PreconditionError(
+                "RFQ campaign configuration is incomplete: both the campaign id and "
+                "a positive campaign physical-call cap are required"
+            )
+        return campaign_id, campaign_cap
 
     async def _record_call_counts(self) -> None:
         """Write this run's call counts onto its execution. Once, at the end.

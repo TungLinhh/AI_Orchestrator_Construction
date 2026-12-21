@@ -51,7 +51,7 @@ PAGE_ORG = $(shell $(PY) scripts/first_org.py 2>/dev/null)
 .PHONY: help install setup migrate migrate-test downgrade seed seed-process dev dev-api dev-worker dev-nats \
         dev-temporal stop status logs test test-unit test-integration test-e2e test-live \
         lint format typecheck check verify-secrets smoke bench clean distclean \
-        audit-db audit-outbox verify-page verify-intake-form page page-stop seed-construction \
+        audit-db audit-outbox verify-page verify-intake-form verify-ui page page-stop serve serve-demo serve-stop seed-construction \
         reset-test-db test-fresh preflight-e2e model-sync seed-test-reference seed-agents seed-docs seed-docs-dry mock-corpus mock-corpus-norun mock-corpus-reset run-fleet fmt seed-free-model demo
 
 help: ## Show this help
@@ -483,7 +483,15 @@ serve: ## Start the chairman's server: the console on a real model (spends free-
 	@echo ""; echo "  Open this (real work, real model):  http://127.0.0.1:$(SERVE_PORT)/api/v1/ui?org=$(PAGE_ORG)";
 	@echo "  Stop it:    make serve-stop"; echo ""
 
-serve-stop: ## Stop the API started by `make serve`
+# Explicit offline mode shares the owned service slot with make serve. It never
+# sweeps/seeds tenants, updates persisted provider profiles, or changes secrets.
+serve-demo: ## Start the offline scripted demo on 8100, without model inference
+	@$(PY) scripts/pgctl.py start
+	@AO_API_AUTH_DISABLED=true AO_MODEL_PROVIDER_DEFAULT=fake AO_EMBEDDING_PROVIDER_DEFAULT=hash $(PY) python scripts/serve_service.py start --port $(SERVE_PORT)
+	@echo ""; echo "  Open this (SCRIPTED DEMO, no live inference):  http://127.0.0.1:$(SERVE_PORT)/api/v1/ui?org=$(PAGE_ORG)";
+	@echo "  Stop it:    make serve-stop"; echo ""
+
+serve-stop: ## Stop the API started by `make serve` or `make serve-demo`
 	@$(PY) python scripts/serve_service.py stop
 
 verify-page: ## Execute the served UI against the live API and check what it rendered
@@ -505,6 +513,14 @@ verify-intake-form: ## Browser regression for the procurement intake form (needs
 		(echo "Playwright is not installed. Install it with: uv pip install playwright && playwright install chromium" && exit 2)
 	@$(PY) scripts/procurement_intake_form_regression.py --base "$(BASE)" --org "$(ORG)" \
 	  $(if $(CHROMIUM),--chromium "$(CHROMIUM)")
+
+
+# Release browser gate. Starts/stops its own fake-provider API unless BASE is set.
+# Requires the migrated DB, organization, Playwright and Chromium; never seeds.
+verify-ui: ## Browser release regressions, including recovery forms (ORG required)
+	@test -n "$(ORG)" || (echo "set ORG=<org_...>" && exit 2)
+	@$(PY) scripts/verify_ui_release.py --org "$(ORG)" \
+	  $(if $(BASE),--base "$(BASE)") $(if $(CHROMIUM),--chromium "$(CHROMIUM)")
 
 
 # ----------------------------------------------------------------- clean ---

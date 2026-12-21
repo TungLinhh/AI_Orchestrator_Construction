@@ -60,6 +60,9 @@ class TaskStatus(StrEnum):
     BLOCKED = "blocked"
     WAITING_FOR_INPUT = "waiting_for_input"
     WAITING_FOR_APPROVAL = "waiting_for_approval"
+    #: A reviewer read the draft and asked for a new source revision. The old
+    #: artifact stays readable; the next revision is a new task.
+    NEEDS_CHANGES = "needs_changes"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELED = "canceled"

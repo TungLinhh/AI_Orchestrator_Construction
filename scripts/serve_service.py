@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -59,7 +60,7 @@ def record_path(pidfile: Path) -> Path:
     return pidfile.with_suffix(".json")
 
 
-def stop(pidfile: Path, timeout: float = 10) -> bool:
+def stop(pidfile: Path, timeout: float = 15) -> bool:
     """Never signal a PID unless its complete recorded identity still matches."""
     receipt = record_path(pidfile)
     if not receipt.exists():
@@ -110,16 +111,33 @@ def start(
             stderr=log,
             start_new_session=True,
         )
-    expected = identity(child.pid)
-    if expected is None:
-        child.wait(timeout=5)
-        raise RuntimeError("API exited before process identity could be recorded")
-    receipt = {"identity": expected, "port": port, "log": str(logfile.resolve())}
-    pidfile.parent.mkdir(parents=True, exist_ok=True)
-    record_path(pidfile).write_text(json.dumps(receipt, indent=2))
-    pidfile.write_text(str(child.pid) + "\n")
+    receipt_written = False
     try:
         deadline = time.monotonic() + timeout
+        executable = shutil.which(argv[0])
+        expected_exe = str(Path(executable).resolve()) if executable else None
+        expected_cwd = str(cwd.resolve())
+        # /proc can briefly expose the forked child before exec has installed
+        # its command line. Never persist that transient process identity.
+        while True:
+            if child.poll() is not None:
+                raise RuntimeError(f"API exited with status {child.returncode}; inspect {logfile}")
+            expected = identity(child.pid)
+            if (
+                expected is not None
+                and expected["argv"] == argv
+                and expected["cwd"] == expected_cwd
+                and expected["exe"] == expected_exe
+            ):
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"API process identity timed out; inspect {logfile}")
+            time.sleep(0.01)
+        receipt = {"identity": expected, "port": port, "log": str(logfile.resolve())}
+        pidfile.parent.mkdir(parents=True, exist_ok=True)
+        record_path(pidfile).write_text(json.dumps(receipt, indent=2))
+        pidfile.write_text(str(child.pid) + "\n")
+        receipt_written = True
         while time.monotonic() < deadline:
             if child.poll() is not None:
                 raise RuntimeError(f"API exited with status {child.returncode}; inspect {logfile}")
@@ -137,8 +155,14 @@ def start(
             time.sleep(0.05)
         raise RuntimeError(f"API readiness timed out; inspect {logfile}")
     except BaseException:
-        stop(pidfile)
-        child.wait(timeout=5)
+        # This unreaped Popen child cannot be a recycled, unrelated PID. Clean
+        # it up even when exec never produced an identity safe to persist.
+        if child.poll() is None:
+            child.terminate()
+        child.wait(timeout=15)
+        if receipt_written:
+            pidfile.unlink(missing_ok=True)
+            record_path(pidfile).unlink(missing_ok=True)
         raise
 
 
@@ -171,6 +195,8 @@ def main() -> None:
                         str(args.port),
                         "--log-level",
                         "warning",
+                        "--timeout-graceful-shutdown",
+                        "5",
                     ],
                     Path.cwd(),
                 )

@@ -711,3 +711,33 @@ async def test_declared_contract_does_not_become_schemaless_prose() -> None:
         task, _context(task=task), model=FunctionModel(respond), gateway=object()
     )
     assert result.output == {}
+
+
+def test_translation_retains_every_non_conversation_request_field() -> None:
+    import dataclasses
+
+    from ai_orchestrator.domain.budget import BudgetState
+
+    budget = BudgetState(max_tokens=1000, max_cost_usd=Money("1"))
+    ledger = object()
+    template = GatewayRequest(
+        profile="default",
+        budget=budget,
+        admission_ledger=ledger,
+        excluded_candidates=frozenset({"openrouter:bad"}),
+        excluded_providers=frozenset({"blocked"}),
+        input_token_upper_bound=321,
+        estimated_input_tokens=123,
+        max_provider_retries=0,
+        caller_validates_output=True,
+        attempt=4,
+    )
+    request = _to_gateway_request(
+        template, [ModelRequest(parts=[UserPromptPart(content="next turn")])], _parameters()
+    )
+    for field in dataclasses.fields(template):
+        if field.name not in {"prompt", "messages", "tools"}:
+            assert getattr(request, field.name) == getattr(template, field.name), field.name
+    assert request.budget is budget
+    assert request.admission_ledger is ledger
+    assert request.prompt == "next turn"

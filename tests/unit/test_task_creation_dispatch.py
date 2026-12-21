@@ -20,3 +20,6 @@ def test_task_creation_dispatch_preserves_custom_contract_and_source_choice() ->
     receipt = json.loads(result.stdout)
     assert receipt["passed"] is True
     assert receipt["live_requests"] == 0
+    assert receipt["hr_template_dispatch"] is True
+    assert receipt["procurement_template_dispatch"] is True
+    assert receipt["provided_input_scope_dispatch"] is True

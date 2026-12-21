@@ -151,7 +151,8 @@ WHERE t.organization_id = CAST(:o AS varchar(40))
 WAITING_ON_CASE = """\
 CASE WHEN (SELECT count(*) FROM approvals ap WHERE ap.task_id = t.id
             AND ap.status = 'pending') > 0 THEN 0
-     WHEN t.status IN ('created', 'assigned', 'failed', 'blocked', 'waiting_for_approval') THEN 0
+     WHEN t.status IN ('created', 'assigned', 'failed', 'blocked', 'waiting_for_approval',
+                        'needs_changes') THEN 0
      WHEN t.status = 'running' THEN 1
      ELSE 2 END"""
 
@@ -183,6 +184,7 @@ _REPORT_TASK = """
 SELECT t.id, t.title, t.goal, t.task_type, t.status, t.priority, t.requester_type,
        t.created_at, t.started_at, t.completed_at, t.deadline_at, t.attempt_count,
        t.failure_category, t.last_error, t.output, t.constraints,
+       t.input->'source_facts'->>'schema' AS source_facts_schema,
        t.input->>'business_workflow' AS business_workflow,
        t.input->>'agent_workflow' AS agent_workflow,
        t.input->>'agent_blueprint_draft' AS agent_blueprint_draft,
@@ -467,6 +469,7 @@ async def task_report(
             "failure_category": head["failure_category"],
             "last_error": head["last_error"],
             "output": head["output"],
+            "source_facts_schema": head["source_facts_schema"],
             "constraints": head["constraints"],
             "spent_tokens": head["spent_tokens"],
             "budget_limit_tokens": head["budget_limit_tokens"],

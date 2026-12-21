@@ -29,6 +29,7 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
+from ai_orchestrator.domain.accounting import classify_usage
 from ai_orchestrator.domain.budget import Money, TokenUsage
 from ai_orchestrator.domain.errors import (
     ExternalServiceError,
@@ -139,6 +140,12 @@ class OpenAICompatibleProvider(ModelProvider):
     async def complete(self, candidate: ModelCandidate, request: ModelRequest) -> ModelResponse:
         payload = request.to_provider_payload(candidate)
         client = self._get_client()
+        admission = None
+        if request.admit is not None:
+            # Admission is per *physical* submission. This method is wrapped by
+            # tenacity, so a retry re-enters it and takes a fresh hold instead of
+            # reusing the failed attempt's reservation.
+            admission = await request.admit(candidate)
         started = time.monotonic()
 
         try:
@@ -282,7 +289,7 @@ class OpenAICompatibleProvider(ModelProvider):
             # the fallback, not a fabricated ledger row.
             raise _error_envelope_error(candidate, envelope)
 
-        return _parse_openai_response(body, candidate, latency_ms)
+        return _parse_openai_response(body, candidate, latency_ms, admission=admission)
 
 
 def _content_filter_refusal(body: dict[str, Any]) -> str | None:
@@ -546,7 +553,11 @@ def _safe_body(response: httpx.Response) -> dict[str, Any]:
 
 
 def _parse_openai_response(
-    body: dict[str, Any], candidate: ModelCandidate, latency_ms: int
+    body: dict[str, Any],
+    candidate: ModelCandidate,
+    latency_ms: int,
+    *,
+    admission: Any = None,
 ) -> ModelResponse:
     choices = body.get("choices") or []
     if not choices:
@@ -563,43 +574,30 @@ def _parse_openai_response(
     ):
         raise ModelUnavailable(f"{candidate.key()}: malformed tool calls")
 
-    raw_usage = body.get("usage") or {}
-    details = raw_usage.get("completion_tokens_details") or {}
-    prompt_details = raw_usage.get("prompt_tokens_details") or {}
-    completion_tokens = int(raw_usage.get("completion_tokens") or 0)
-    reasoning_tokens = int(details.get("reasoning_tokens") or 0)
-    if not 0 <= reasoning_tokens <= completion_tokens:
-        raise ModelUnavailable(
-            f"{candidate.key()}: inconsistent completion/reasoning usage",
-            details={
-                "completion_tokens": completion_tokens,
-                "reasoning_tokens": reasoning_tokens,
-                # Local verdict, not a transport fault: retrying the identical
-                # request cannot change the provider's miscount, so the gateway
-                # must fail over instead of re-posting (see `_should_retry`).
-                "retryable": False,
-            },
-        )
-    usage = TokenUsage(
-        input_tokens=int(raw_usage.get("prompt_tokens") or 0),
-        # OpenRouter's completion count includes reasoning; our internal buckets
-        # are additive. Preserve raw_usage, but count each completion token once.
-        output_tokens=completion_tokens - reasoning_tokens,
-        reasoning_tokens=reasoning_tokens,
-        cache_read_tokens=int(prompt_details.get("cached_tokens") or 0),
-    )
+    # Classify the provider's usage instead of rejecting the response on it. A
+    # provider that answers with a valid artifact and a self-contradictory token
+    # count has told us one true thing and one false one; we keep the artifact
+    # and quarantine the accounting. The old parser threw the artifact away,
+    # which lost real work over a bookkeeping error (F### in architecture-next).
+    # The value is passed through verbatim, including a falsy malformed one, so
+    # the raw object can be preserved for the audit trail.
+    accounting = classify_usage(body.get("usage"))
 
-    return ModelResponse(
+    response = ModelResponse(
         text=message.get("content") or "",
         tool_calls=message.get("tool_calls") or [],
-        usage=usage,
-        cost_usd=_cost_from_body(raw_usage, candidate),
         model_used=body.get("model") or candidate.model,
         provider=candidate.provider,
         latency_ms=latency_ms,
         finish_reason=choices[0].get("finish_reason") or "",
-        raw_usage=raw_usage,
+        admission=admission,
     )
+    response.install_accounting(accounting)
+    if accounting.is_verified and accounting.reported_cost_usd is None:
+        # No provider-reported cost, and the usage is trustworthy: the local
+        # estimate on the verified counts is the best answer available.
+        response.cost_usd = _cost_from_body(accounting.raw_usage, candidate)
+    return response
 
 
 def _cost_from_body(raw_usage: dict[str, Any], candidate: ModelCandidate) -> Money:
@@ -651,6 +649,12 @@ class DeterministicProvider(ModelProvider):
     async def complete(self, candidate: ModelCandidate, request: ModelRequest) -> ModelResponse:
         self.call_count += 1
         self.calls.append(request)
+        admission = None
+        if request.admit is not None:
+            # A deterministic call is still a real budget consumer; admitting it
+            # keeps the offline/harness path exercising the same gate as a
+            # network adapter.
+            admission = await request.admit(candidate)
         if self._latency_ms:
             await asyncio.sleep(self._latency_ms / 1000)
 
@@ -693,6 +697,10 @@ class DeterministicProvider(ModelProvider):
             provider=candidate.provider,
             latency_ms=self._latency_ms,
             finish_reason="tool_calls" if tool_calls else "stop",
+            # The scripted counts are known by construction; a real adapter that
+            # produces no verdict is deliberately not trusted this way.
+            usage_is_measured=True,
+            admission=admission,
         )
 
 

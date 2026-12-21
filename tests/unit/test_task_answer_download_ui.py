@@ -27,12 +27,22 @@ const fetch = async (url, options) => {
   return {ok: true, blob: async () => new Blob(['complete answer'])};
 };
 """
+    script += (
+        "\nfunction rfqFormHTML(output) {"
+        + source.split("function rfqFormHTML(output) {", 1)[1].split(
+            "function renderAnswer(t) {", 1
+        )[0]
+    )
     script += "\nfunction renderAnswer(t) {" + renderer
     script += r"""
 (async () => {
   renderAnswer({id: 'tsk_test', status: 'running', output: {summary: 'partial'}});
   assert.equal(elements.taskAnswerDownload.hidden, true);
   assert.equal(calls.length, 0);
+  renderAnswer({id: 'tsk_draft', status: 'waiting_for_approval',
+    source_facts_schema: 'hr-interview-facts/v1', output: {summary: 'Draft'}});
+  assert.equal(elements.taskAnswerDownload.hidden, false);
+  assert.equal(elements.taskAnswerDownload.textContent, 'Download draft');
   renderAnswer({id: 'tsk_test', status: 'completed', output: {summary: 'Full answer'}});
   assert.equal(elements.taskAnswerDownload.hidden, false);
   assert.equal(elements.taskAnswerDownload.textContent, 'Download answer');

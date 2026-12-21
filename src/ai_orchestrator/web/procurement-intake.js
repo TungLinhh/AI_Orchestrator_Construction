@@ -1,10 +1,11 @@
 /* Source intake creates a campaign; approvals and external writes remain server-owned. */
 const ProcurementIntake = (() => {
   const { L, card, form, input, area, select, wireForm } = Management;
-  function panel(ctx) {
+  function panel(ctx, options = {}) {
+    const revision = options.revision === true;
     return card(
-      L("Prepare a real purchase", "Chuẩn bị đợt mua sắm thật"),
-      `<details><summary>${esc(L("Add BOQ and supplier quotations", "Nhập BOQ và báo giá nhà cung cấp"))}</summary>` +
+      revision ? L("Revise procurement sources", "Điều chỉnh nguồn procurement") : L("Prepare a real purchase", "Chuẩn bị đợt mua sắm thật"),
+      `<details><summary>${esc(L("Add BOQ and supplier quotations", "Nhập BOQ và báo giá nhà cung cấp"))}</summary><p>${esc(L("The demo fills fictional source records for editing. Create and run remain separate actions; both human review gates remain mandatory. No RFQ, PO or payment is sent.", "Dữ liệu demo là hồ sơ nguồn hư cấu để chỉnh sửa. Tạo và chạy là các thao tác riêng; vẫn phải qua hai cổng duyệt của người. Không gửi RFQ, phát hành PO hay thanh toán."))}</p><button type="button" class="btn" id="intake-fill-demo" ${ctx.can_administer ? "" : "disabled"}>${esc(L("Fill demo sources", "Điền dữ liệu demo"))}</button>` +
         form(
           "procurement-intake",
           area(
@@ -64,8 +65,9 @@ const ProcurementIntake = (() => {
             ) +
             `<fieldset class="wide intake-group"><legend>1 · ${esc(L("BOQ materials", "Danh mục vật tư BOQ"))}</legend><div id="intake-materials"></div><button class="btn sm" type="button" id="intake-add-material">${esc(L("Add material", "Thêm vật tư"))}</button></fieldset>` +
             `<fieldset class="wide intake-group"><legend>2 · ${esc(L("Supplier source records", "Hồ sơ nguồn nhà cung cấp"))}</legend><p class="form-notice">${esc(L("At least three suppliers. Record actual legal, financial, HSE and quotation sources.", "Tối thiểu ba NCC. Ghi nguồn pháp lý, tài chính, HSE và báo giá thực tế."))}</p><div id="intake-suppliers"></div><button class="btn sm" type="button" id="intake-add-supplier">${esc(L("Add supplier", "Thêm nhà cung cấp"))}</button></fieldset>` +
+            (revision ? area("revision_reason", L("Reason and new sources", "Lý do và nguồn mới"), "", "required minlength=10 maxlength=10000") + `<input type="hidden" name="expected_hash" value="${esc(options.expectedHash || "")}">` : "") +
             `<fieldset class="wide intake-group"><legend>3 · ${esc(L("Quote each BOQ line", "Báo giá từng dòng BOQ"))}</legend><p class="form-notice">${esc(L("Quantities follow the BOQ. Certificates and conformity are source claims for QA to verify; a human material review remains mandatory.", "Số lượng lấy từ BOQ. Chứng chỉ và tính phù hợp là khai báo nguồn để QA kiểm tra; vẫn phải qua người vật tư duyệt."))}</p><div id="intake-quotes"></div></fieldset>`,
-          L("Create procurement for review", "Tạo đợt mua sắm để xét duyệt"),
+          revision ? L("Compare and request review", "So sánh và gửi duyệt") : L("Create procurement for review", "Tạo đợt mua sắm để xét duyệt"),
           !ctx.can_administer,
           L(
             "Creation does not run work, send RFQs, issue POs or pay. Delivery and invoices are supplied later with their own evidence.",
@@ -75,7 +77,7 @@ const ProcurementIntake = (() => {
         `</details>`,
     );
   }
-  function wire(ctx, guard) {
+  function wire(ctx, guard, options = {}) {
     const host = document.getElementById("procurement-intake");
     if (!host) return;
     let materialSequence = 0,
@@ -298,56 +300,126 @@ const ProcurementIntake = (() => {
     document.getElementById("intake-add-supplier").onclick = addSupplier;
     addMaterial();
     for (let n = 0; n < 3; n++) addSupplier();
+    let edited = false;
+    host.addEventListener("input", () => { edited = true; });
+    host.addEventListener("change", () => { edited = true; });
+    host.addEventListener("click", (event) => {
+      if (event.target.closest("[data-remove],#intake-add-material,#intake-add-supplier")) edited = true;
+    });
+    function populate(data) {
+      const setValues = (node, values) => {
+        for (const [name, value] of Object.entries(values)) {
+          const field = node.querySelector(`[name="${name}"]`);
+          if (field && !Array.isArray(value)) field.value = String(value);
+        }
+      };
+      for (const row of [...materialRows(), ...supplierRows()]) row.remove();
+      ensureQuotes();
+      for (const material of data.boq) {
+        addMaterial();
+        setValues(materialRows().at(-1), material);
+      }
+      for (const supplier of data.suppliers) {
+        addSupplier();
+        setValues(supplierRows().at(-1), supplier);
+      }
+      setValues(host, Object.fromEntries(
+        ["boss_brief", "boq_source", "material_review_owner", "need_date", "g3_date", "synthetic"].map(key => [key, data[key]])
+      ));
+      ensureQuotes();
+      supplierRows().forEach((supplierRow, supplierIndex) => {
+        materialRows().forEach((materialRow, materialIndex) => {
+          setValues(quoteNodes.get(pairKey(supplierRow, materialRow)),
+            data.suppliers[supplierIndex].quotes.find(quote => quote.material_id === data.boq[materialIndex].material_id) || {});
+        });
+      });
+      syncQuoteLabels();
+    }
+    const fillDemo = document.getElementById("intake-fill-demo");
+    if (options.revision) fillDemo.hidden = true;
+    fillDemo.onclick = async () => {
+      fillDemo.disabled = true;
+      try {
+        const sample = await apiGet("/workflows/examples/intake", { kind: "procurement" });
+        if (!guard.current()) return;
+        if (edited && !window.confirm(L("Replace the current form with fictional demo sources?", "Thay nội dung đang nhập bằng dữ liệu demo hư cấu?"))) return;
+        populate(sample.intake);
+        edited = true;
+        host.closest("details").open = true;
+        toast(L("Fictional sources filled. Review and create when ready.", "Đã điền nguồn hư cấu. Kiểm tra rồi tạo khi sẵn sàng."));
+      } catch (error) {
+        toast(error.message, true);
+      } finally {
+        if (guard.current()) fillDemo.disabled = !ctx.can_administer;
+      }
+    };
+    function payload() {
+      const value = (name) => host.querySelector(`[name="${name}"]`).value;
+      const synthetic = value("synthetic") === "true";
+      const boq = materials().map((m) => ({
+        ...m,
+        quantity: Number(m.quantity),
+        long_lead: m.long_lead === "true",
+      }));
+      const suppliersPayload = supplierRows().map((sRow) => {
+        const s = rowValues(sRow);
+        return {
+          ...s,
+          synthetic,
+          legal_valid: s.legal_valid === "true",
+          quotes: materialRows().map((mRow) => {
+            const m = rowValues(mRow);
+            const line = quoteNodes.get(pairKey(sRow, mRow));
+            const q = line ? rowValues(line) : {};
+            return {
+              ...q,
+              material_id: m.material_id,
+              quantity: Number(m.quantity),
+              unit_price: Number(q.unit_price),
+              delivery_days: Number(q.delivery_days),
+              warranty_months: Number(q.warranty_months),
+              spec_compliant: q.spec_compliant === "true",
+              currency: "VND",
+            };
+          }),
+        };
+      });
+      return {
+        ...Object.fromEntries(
+          [
+            "boss_brief",
+            "boq_source",
+            "material_review_owner",
+            "need_date",
+            "g3_date",
+          ].map((k) => [k, value(k)]),
+        ),
+        synthetic,
+        boq,
+        suppliers: suppliersPayload,
+      };
+    }
+    host.intakeDraft = () => ({
+      brief: payload(),
+      reason: host.querySelector('[name="revision_reason"]')?.value || "",
+      expected_hash: host.querySelector('[name="expected_hash"]')?.value || "",
+    });
+    if (options.initial) {
+      populate(options.initial.brief || options.initial);
+      const reason = host.querySelector('[name="revision_reason"]');
+      if (reason) reason.value = options.initial.reason || "";
+      const hash = host.querySelector('[name="expected_hash"]');
+      if (hash && options.initial.expected_hash) hash.value = options.initial.expected_hash;
+    }
     wireForm(
       "procurement-intake",
       async () => {
-        const value = (name) => host.querySelector(`[name="${name}"]`).value;
-        const synthetic = value("synthetic") === "true";
-        const boq = materials().map((m) => ({
-          ...m,
-          quantity: Number(m.quantity),
-          long_lead: m.long_lead === "true",
-        }));
-        const suppliersPayload = supplierRows().map((sRow) => {
-          const s = rowValues(sRow);
-          return {
-            ...s,
-            synthetic,
-            legal_valid: s.legal_valid === "true",
-            quotes: materialRows().map((mRow) => {
-              const m = rowValues(mRow);
-              const line = quoteNodes.get(pairKey(sRow, mRow));
-              const q = line ? rowValues(line) : {};
-              return {
-                ...q,
-                material_id: m.material_id,
-                quantity: Number(m.quantity),
-                unit_price: Number(q.unit_price),
-                delivery_days: Number(q.delivery_days),
-                warranty_months: Number(q.warranty_months),
-                spec_compliant: q.spec_compliant === "true",
-                currency: "VND",
-              };
-            }),
-          };
-        });
-        const created = await apiPost("/workflows/procurement", {
-          ...Object.fromEntries(
-            [
-              "boss_brief",
-              "boq_source",
-              "material_review_owner",
-              "need_date",
-              "g3_date",
-            ].map((k) => [k, value(k)]),
-          ),
-          synthetic,
-          boq,
-          suppliers: suppliersPayload,
-        });
+        if (options.submit) return options.submit(host.intakeDraft());
+        const created = await apiPost("/workflows/procurement", payload());
         if (guard.current()) go("#/processes/workflows/" + created.id);
       },
       guard,
+      options.renderResult,
     );
   }
   return { panel, wire };

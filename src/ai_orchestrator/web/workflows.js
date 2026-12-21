@@ -19,13 +19,75 @@ const BusinessWorkflows = (() => {
     select,
     wireForm,
   } = Management;
+  function rubricRows(values) {
+    return Object.keys(values).filter(k => /^rubric_key_\d+$/.test(k)).map(k => {
+      const i = k.slice("rubric_key_".length);
+      return {key: values[k], label: values["rubric_label_" + i] || "", max_points: Number(values["rubric_weight_" + i])};
+    });
+  }
+  function rubricRow(row, index) {
+    return `<div class="rubric-row" data-rubric-index="${index}"><input type="hidden" name="rubric_key_${index}" value="${esc(row.key)}">` + input(
+      "rubric_label_" + index, L("Criterion", "Tiêu chí"), row.label || row.key,
+      "text", "required maxlength=200",
+    ) + input("rubric_weight_" + index, L("Points", "Điểm tối đa"), row.max_points,
+      "number", "required min=1 max=100 step=1") +
+      `<button type="button" class="btn" data-remove-rubric>${esc(L("Remove criterion", "Xóa tiêu chí"))}</button></div>`;
+  }
+  function rubricFields(v = {}) {
+    const draft = rubricRows(v);
+    const rows = draft.length ? draft : v.rubric_spec || [
+      {key: "mechanical", label: L("Mechanical systems", "Hệ thống cơ"), max_points: 25},
+      {key: "electrical", label: L("Electrical systems", "Hệ thống điện"), max_points: 25},
+      {key: "coordination", label: L("Coordination", "Phối hợp"), max_points: 20},
+      {key: "commissioning", label: L("Commissioning", "Chạy thử"), max_points: 15},
+      {key: "hse", label: L("Health and safety", "An toàn"), max_points: 10},
+      {key: "documentation", label: L("Documentation", "Hồ sơ"), max_points: 5},
+    ];
+    return `<fieldset class="rubric-editor"><legend>${esc(L("Role-specific assessment", "Tiêu chí đánh giá đúng vị trí"))}</legend><p>${esc(L("The initial criteria are an MEP example. Replace the names and weights for another position. Total 100 points; a person reviews the resulting rubric before CV scoring.", "Các tiêu chí ban đầu là mẫu MEP. Thay tên và trọng số đúng vị trí tuyển dụng. Tổng 100 điểm; người phụ trách duyệt rubric trước khi chấm CV."))}</p><div data-rubric-rows>${rows.map(rubricRow).join("")}</div><div class="btn-row"><button type="button" class="btn" data-add-rubric>${esc(L("Add criterion", "Thêm tiêu chí"))}</button><output data-rubric-total role="status"></output></div>` + input(
+      "rubric_threshold", L("Shortlist threshold /100", "Ngưỡng shortlist /100"),
+      v.rubric_threshold ?? 70, "number", "required min=0 max=100 step=1",
+    ) + "</fieldset>";
+  }
+  function rubricValues(values) {
+    const criteria = rubricRows(values);
+    if (!criteria.length || criteria.length > 20 || criteria.reduce((sum, row) => sum + row.max_points, 0) !== 100)
+      throw new Error(L("Use 1–20 criteria totalling exactly 100 points.", "Cần 1–20 tiêu chí với tổng đúng 100 điểm."));
+    return {rubric_spec: criteria, rubric_threshold: Number(values.rubric_threshold)};
+  }
+  function wireRubricEditor(formId) {
+    const editor = document.getElementById(formId)?.querySelector(".rubric-editor");
+    if (!editor) return;
+    const rows = editor.querySelector("[data-rubric-rows]");
+    const add = editor.querySelector("[data-add-rubric]");
+    function update() {
+      const items = [...rows.querySelectorAll(".rubric-row")];
+      const sum = items.reduce((total, row) => total + Number(row.querySelector('input[type="number"]').value), 0);
+      editor.querySelector("[data-rubric-total]").textContent = L("Total: ", "Tổng: ") + sum + "/100";
+      add.disabled = items.length >= 20;
+      for (const row of items) {
+        row.querySelector("[data-remove-rubric]").disabled = items.length <= 1;
+        row.querySelector("[data-remove-rubric]").onclick = () => { row.remove(); update(); };
+      }
+    }
+    add.onclick = () => {
+      const indices = [...rows.querySelectorAll(".rubric-row")].map(row => Number(row.dataset.rubricIndex));
+      const next = Math.max(-1, ...indices) + 1;
+      const keys = new Set([...rows.querySelectorAll('input[type="hidden"]')].map(field => field.value));
+      let keyIndex = next;
+      while (keys.has("criterion_" + keyIndex)) keyIndex++;
+      rows.insertAdjacentHTML("beforeend", rubricRow({key: "criterion_" + keyIndex, label: "", max_points: 1}, next));
+      update();
+    };
+    editor.oninput = update;
+    update();
+  }
   async function render(r, guard) {
     paint(
       page(
         L("Business workflows", "Workflow nghiệp vụ"),
         L(
-          "MEP recruitment through onboarding, then procurement. Every stage has evidence and an explicit review mode.",
-          "Tuyển MEP đến onboarding, rồi procurement. Mỗi bước có chứng cứ và chế độ duyệt rõ ràng.",
+          "Recruitment by position through onboarding, then procurement. Each stage records evidence and required human reviews.",
+          "Tuyển dụng theo vị trí đến onboarding, rồi procurement. Mỗi bước lưu chứng cứ và cổng duyệt của người.",
         ),
         [["workflows",L("Business workflows","Workflow nghiệp vụ"),"#/processes/workflows"],
          ["catalogue",L("Procedure catalogue","Danh mục quy trình"),"#/processes/catalogue"],
@@ -97,6 +159,7 @@ const BusinessWorkflows = (() => {
                 [["false", L("Real business inputs", "Dữ liệu nghiệp vụ thật")], ["true", L("Fictional acceptance inputs — real review gates", "Dữ liệu nghiệm thu hư cấu — vẫn phải duyệt")]],
                 "false",
               ) +
+              rubricFields() +
               area(
                 "boss_brief",
                 L(
@@ -142,11 +205,22 @@ const BusinessWorkflows = (() => {
         guard,
       );
       ProcurementIntake.wire(ctx, guard);
+      wireRubricEditor("hiring-brief");
       wireForm(
         "hiring-brief",
         async (values) => {
+          const brief = Object.fromEntries(Object.entries(values).filter(([key]) => !key.startsWith("rubric_")));
+          const rubric = rubricValues(values);
+          // New non-MEP campaigns use neutral identifiers. Existing campaigns and
+          // revisions keep their reviewed criterion IDs and evidence lineage.
+          if (!String(values.position).toLowerCase().includes("mep"))
+            rubric.rubric_spec = rubric.rubric_spec.map((row, index) => ({
+              ...row,
+              key: "criterion_" + index,
+            }));
           const created = await apiPost("/workflows/hiring", {
-            ...values,
+            ...brief,
+            ...rubric,
             synthetic: values.synthetic === "true",
             salary_min: Number(values.salary_min),
             salary_max: Number(values.salary_max),
@@ -175,7 +249,8 @@ const BusinessWorkflows = (() => {
     }
     let refreshTimer = null,
       feedbackDraft = "",
-      revisionDraft = null;
+      revisionDraft = null,
+      procurementRevisionDraft = null;
     const formDrafts = new Map();
     function deferForEditing() {
       if (
@@ -190,16 +265,21 @@ const BusinessWorkflows = (() => {
       }, 10000);
       return true;
     }
-    async function refresh() {
+    async function refresh({ force = false } = {}) {
       if (refreshTimer) clearTimeout(refreshTimer);
       const revisionForm = document.getElementById("workflow-revision");
-      if (deferForEditing()) return;
+      const procurementForm = document.getElementById("procurement-intake");
+      if (!force && deferForEditing()) return;
+      if (procurementForm?.intakeDraft)
+        procurementRevisionDraft = procurementForm.intakeDraft();
       if (revisionForm)
         revisionDraft = Object.fromEntries(new FormData(revisionForm));
       for (const id of [
         "workflow-evidence",
         "workflow-feedback-answer",
         "workflow-feedback-confirm",
+        "workflow-correction",
+        "workflow-supplement",
       ]) {
         const form = document.getElementById(id);
         if (form)
@@ -214,9 +294,11 @@ const BusinessWorkflows = (() => {
       if (draftInput) feedbackDraft = draftInput.value;
       const h = await apiGet(`/workflows/${encodeURIComponent(selectedId)}`);
       if (!guard.current()) return;
-      if (deferForEditing()) return;
+      if (!force && deferForEditing()) return;
       const canRun =
         !h.waiting &&
+        !h.correction &&
+        !h.requested_input &&
         !h.control?.paused &&
         !["completed", "failed", "canceled", "expired"].includes(h.status);
       const intake = h.stages.find((s) => s.key === "cv_intake");
@@ -284,7 +366,7 @@ const BusinessWorkflows = (() => {
       body(
         journey +
           `<div class="campaign-progress" role="group" aria-label="${h.completed} / ${h.total}"><span style="width:${Math.round((h.completed / Math.max(h.total, 1)) * 100)}%"></span></div>` +
-          `<div class="btn-row">${link("#/processes/workflows", L("All workflows", "Tất cả workflow"))}${link("#/give/" + h.id, L("Open task tree and events", "Mở cây task và sự kiện"))}${link("#/work/approvals", L("Human approval inbox", "Hộp thư cần người duyệt"))}<button class="btn" id="workflow-run" ${ctx.can_administer && canRun ? "" : "disabled"}>${esc(L("Run / resume workflow", "Chạy / tiếp tục workflow"))}</button><button class="btn sm" id="workflow-refresh">${esc(L("Refresh evidence", "Cập nhật chứng cứ"))}</button></div>` +
+          `<div class="btn-row">${link("#/processes/workflows", L("All workflows", "Tất cả workflow"))}${link("#/give/" + h.id, L("Open task tree and events", "Mở cây task và sự kiện"))}${link("#/work/approvals", L("Human approval inbox", "Hộp thư cần người duyệt"))}<button class="btn" id="workflow-run" ${ctx.can_administer && canRun ? "" : "disabled"}>${esc(L("Run / resume workflow", "Chạy / tiếp tục workflow"))}</button><button class="btn sm" id="workflow-download">${esc(L("Download recorded artifacts", "Tải hồ sơ đã tạo"))}</button><button class="btn sm" id="workflow-refresh">${esc(L("Refresh evidence", "Cập nhật chứng cứ"))}</button></div>` +
           card(
             h.title,
             fields([
@@ -326,6 +408,8 @@ const BusinessWorkflows = (() => {
           receiptPanel(h, ctx) +
           revisionPanel(h, ctx, revisionDraft) +
           `</aside><div class="campaign-main">` +
+          correctionPanel(h, ctx) +
+          supplementPanel(h, ctx) +
           scoreTable +
           (h.mail_intake
             ? card(
@@ -586,9 +670,11 @@ const BusinessWorkflows = (() => {
           guard,
         );
       }
-      if (h.status === "failed" && ctx.can_administer) {
+      if ((h.status === "failed" || (h.status === "completed" && h.kind === "procurement")) && ctx.can_administer) {
         const retryButton = document.createElement("button");
         retryButton.className = "btn";
+        retryButton.id = "workflow-retry";
+        retryButton.title = L("Starts a fresh workflow with new reviews and delivery evidence. Original records remain available.", "Tạo đợt mới, duyệt lại và bổ sung giao nhận mới. Giữ nguyên hồ sơ gốc.");
         retryButton.textContent = L(
           "Retry as a new workflow",
           "Thử lại bằng workflow mới",
@@ -607,6 +693,21 @@ const BusinessWorkflows = (() => {
           }
         };
       }
+      document.getElementById("workflow-download").onclick = async () => {
+        const button = document.getElementById("workflow-download");
+        button.disabled = true;
+        try {
+          const response = await fetch(API + "/workflows/" + encodeURIComponent(h.id) + "/artifacts/download", {headers: authHeaders()});
+          if (!response.ok) throw new Error(L("Artifact download failed. Refresh and try again.", "Không tải được hồ sơ. Hãy cập nhật và thử lại."));
+          const url = URL.createObjectURL(await response.blob());
+          const anchor = document.createElement("a");
+          anchor.href = url;
+          anchor.download = "workflow-artifacts.md";
+          anchor.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch (err) { toast(err.message, true); }
+        finally { if (guard.current()) button.disabled = false; }
+      };
       document.getElementById("workflow-refresh").onclick = () =>
         refresh().catch((err) => toast(err.message, true));
       document.getElementById("workflow-run").onclick = async () => {
@@ -619,6 +720,59 @@ const BusinessWorkflows = (() => {
         }
       };
       wireFeedback(h, ctx, guard);
+      if (h.correction) {
+        const correctionLines =
+          h.stages.find((s) => s.key === "po")?.output?.lines || [];
+        wireForm(
+          "workflow-correction",
+          async (values) => {
+            const result = await apiPost(
+              "/workflows/" + h.id + "/corrections",
+              {
+                stage_key: h.correction.stage_key,
+                expected_version: h.correction.version,
+                evidence: {
+                  source: "console:corrected-delivery",
+                  synthetic: h.synthetic === true,
+                  grn_lines: correctionLines.map((_, i) => ({
+                    supplier_id: values[`delivery_supplier_${i}`],
+                    material_id: values[`delivery_material_${i}`],
+                    quantity: Number(values[`grn_qty_${i}`]),
+                  })),
+                  invoice_lines: correctionLines.map((_, i) => ({
+                    supplier_id: values[`delivery_supplier_${i}`],
+                    material_id: values[`delivery_material_${i}`],
+                    quantity: Number(values[`invoice_qty_${i}`]),
+                    unit_price: Number(values[`invoice_price_${i}`]),
+                  })),
+                },
+                reason: values.reason,
+              },
+            );
+            if (guard.current()) await refresh({ force: true });
+            return result;
+          },
+          guard,
+        );
+      }
+      if (h.requested_input)
+        wireForm(
+          "workflow-supplement",
+          async (values) => {
+            const result = await apiPost(
+              "/workflows/" + h.id + "/supplements",
+              {
+                stage_key: h.requested_input.stage_key,
+                expected_version: h.requested_input.version,
+                answer: values.answer,
+                reason: values.reason || "",
+              },
+            );
+            if (guard.current()) await refresh({ force: true });
+            return result;
+          },
+          guard,
+        );
       // A refreshed stage or feedback revision must not inherit another form's
       // draft. The reviewed offer hash is part of the scope as well.
       const draftScopes = {
@@ -630,6 +784,12 @@ const BusinessWorkflows = (() => {
           : null,
         "workflow-feedback-answer": String(h.control?.feedback?.revision),
         "workflow-feedback-confirm": String(h.control?.feedback?.revision),
+        "workflow-correction": h.correction
+          ? "correction:" + h.correction.version
+          : null,
+        "workflow-supplement": h.requested_input
+          ? "supplement:" + h.requested_input.version
+          : null,
       };
       for (const [id, scope] of Object.entries(draftScopes)) {
         const form = document.getElementById(id);
@@ -642,6 +802,16 @@ const BusinessWorkflows = (() => {
             field.value = draft.values[field.name];
         }
       }
+      if (h.kind === "procurement" && ctx.can_administer) {
+        ProcurementIntake.wire(ctx, guard, {
+          revision: true,
+          initial: procurementRevisionDraft || {brief: h.brief, expected_hash: h.brief_hash},
+          submit: (draft) => apiPost("/workflows/" + h.id + "/revisions", draft),
+          renderResult: (result) => link("#/approval/" + result.approval_id,
+            L("Review this revision before creating a fresh workflow", "Duyệt revision này trước khi tạo workflow mới")),
+        });
+      }
+      wireRubricEditor("workflow-revision");
       wireForm(
         "workflow-revision",
         (values) =>
@@ -652,6 +822,7 @@ const BusinessWorkflows = (() => {
               salary_min: Number(values.salary_min),
               salary_max: Number(values.salary_max),
               start_date: values.start_date,
+              ...rubricValues(values),
             },
             expected_hash: values.expected_hash,
             reason: values.reason,
@@ -722,7 +893,15 @@ const BusinessWorkflows = (() => {
     await refresh();
   }
   function revisionPanel(h, ctx, draft) {
-    if (h.kind !== "mep_hiring" || !h.brief || !ctx.can_administer) return "";
+    if (!h.brief || !ctx.can_administer) return "";
+    if (h.kind === "procurement" &&
+        (!Array.isArray(h.brief.boq) || !Array.isArray(h.brief.suppliers)))
+      return card(L("Procurement revision", "Revision procurement"),
+        `<p>${esc(L("Source intake is unavailable in this report. Reload with an administrator account to prepare a revision; the current workflow remains available.", "Báo cáo chưa có hồ sơ nguồn để chỉnh sửa. Tải lại bằng tài khoản quản trị để tạo revision; workflow hiện tại vẫn sử dụng được."))}</p>`);
+    if (h.kind === "procurement") return ProcurementIntake.panel(ctx, {
+      revision: true, expectedHash: h.brief_hash,
+    }) + `<p class="form-notice">${esc(L("A different human reviews the exact changes. All stages and approvals restart in a fresh workflow; the original workflow and artifacts stay unchanged. Delivery evidence must be supplied again.", "Người khác duyệt đúng thay đổi. Workflow mới chạy lại các bước và cổng duyệt; workflow và tài liệu cũ giữ nguyên. Cần bổ sung lại chứng từ giao nhận."))}</p>`;
+    if (h.kind !== "mep_hiring") return "";
     const v = { ...h.brief, ...draft };
     return card(
       L("Revise the hiring brief", "Điều chỉnh brief tuyển dụng"),
@@ -764,6 +943,7 @@ const BusinessWorkflows = (() => {
               "date",
               "required",
             ) +
+            rubricFields(v) +
             area(
               "reason",
               L("Reason and new sources needed", "Lý do và nguồn cần bổ sung"),
@@ -886,6 +1066,167 @@ const BusinessWorkflows = (() => {
             `<div><p>${badge(action.state)} ${esc(action.id)}</p>${details(L("Prepared input and observed receipt", "Đầu vào đã lưu và receipt quan sát"), { input: action.snapshot, receipt: action.receipt, error: action.last_error })}${["unknown", "sending", "prepared"].includes(action.state) ? `<button class="btn" data-reconcile="${esc(action.id)}" ${ctx.can_approve ? "" : "disabled"}>${esc(L("Read back mailbox to reconcile", "Đọc lại hộp thư để đối chiếu"))}</button>` : ""}</div>`,
         )
         .join(""),
+    );
+  }
+  function correctionPanel(h, ctx) {
+    const correction = h.correction;
+    if (!correction) return "";
+    const match = correction.match || {};
+    const discrepancies = match.discrepancies || [];
+    const poLines = h.stages.find((s) => s.key === "po")?.output?.lines || [];
+    const delivery = h.stages.find((s) => s.key === "delivery")?.output || {};
+    const grnBy = new Map((delivery.grn || []).map((r) => [r.material_id, r]));
+    const invoiceBy = new Map(
+      (delivery.invoice || []).map((r) => [r.material_id, r]),
+    );
+    const currentLines = poLines.length
+      ? table(
+          [
+            L("Material", "Vật tư"),
+            L("Supplier", "Nhà cung cấp"),
+            L("PO", "PO"),
+            L("GRN", "GRN"),
+            L("Invoice", "Hóa đơn"),
+          ],
+          poLines.map((line) => {
+            const grn = grnBy.get(line.material_id);
+            const invoice = invoiceBy.get(line.material_id);
+            return [
+              esc(line.material_id),
+              esc(line.supplier_id),
+              esc(`${line.quantity} @ ${line.unit_price}`),
+              esc(grn ? grn.quantity : "—"),
+              esc(invoice ? `${invoice.quantity} @ ${invoice.unit_price}` : "—"),
+            ];
+          }),
+        )
+      : "";
+    const discrepancyRows = discrepancies.length
+      ? table(
+          [
+            L("Material", "Vật tư"),
+            L("Field", "Trường"),
+            L("Document", "Chứng từ"),
+            L("Expected", "Mong đợi"),
+            L("Actual", "Thực tế"),
+            L("GRN", "GRN"),
+            L("Message", "Thông báo"),
+          ],
+          discrepancies.map((d) => [
+            esc(d.material_id),
+            esc(d.field),
+            esc(d.document),
+            esc(d.expected),
+            esc(d.actual),
+            esc(d.grn ?? "—"),
+            esc(d.message ?? ""),
+          ]),
+        )
+      : "";
+    const deliveryFields = poLines.length
+      ? poLines
+          .map((line, i) => {
+            const grn = grnBy.get(line.material_id);
+            const invoice = invoiceBy.get(line.material_id);
+            return (
+              `<div class="intake-line"><h4>${esc(line.material_id)} · ${esc(line.supplier_id)} — PO ${esc(line.quantity)} @ ${esc(line.unit_price)} VND</h4>` +
+              `<input type="hidden" name="delivery_supplier_${i}" value="${esc(line.supplier_id)}">` +
+              `<input type="hidden" name="delivery_material_${i}" value="${esc(line.material_id)}">` +
+              input(
+                `grn_qty_${i}`,
+                L("Received quantity (GRN)", "Số lượng nhận (GRN)"),
+                grn ? grn.quantity : "",
+                "number",
+                "required min=0 step=0.001",
+              ) +
+              input(
+                `invoice_qty_${i}`,
+                L("Invoiced quantity", "Số lượng trên hóa đơn"),
+                invoice ? invoice.quantity : "",
+                "number",
+                "required min=0 step=0.001",
+              ) +
+              input(
+                `invoice_price_${i}`,
+                L("Invoiced unit price (VND)", "Đơn giá hóa đơn (VND)"),
+                invoice ? invoice.unit_price : "",
+                "number",
+                "required min=0 step=1",
+              ) +
+              `</div>`
+            );
+          })
+          .join("")
+      : `<p class="form-notice">${esc(L("The awarded PO lines are missing; refresh the workflow.", "Thiếu dòng PO đã trúng thầu; hãy làm mới workflow."))}</p>`;
+    return card(
+      L("Three-way-match discrepancy", "Sai khác đối chiếu ba bên"),
+      `<p class="form-notice" role="status">${esc(L("The workflow cannot close until PO, GRN and invoice match. No payment has been executed.", "Workflow chưa thể đóng khi PO, GRN và hóa đơn còn sai khác. Chưa thực hiện thanh toán."))}</p>` +
+        `<p>${badge(match.conclusion || "not_matched")} ${esc(match.reason || "")}</p>` +
+        (currentLines
+          ? `<h4>${esc(L("Current values", "Giá trị hiện tại"))}</h4>${currentLines}`
+          : "") +
+        (discrepancyRows
+          ? `<h4>${esc(L("Discrepancies", "Các sai khác"))}</h4>${discrepancyRows}`
+          : "") +
+        form(
+          "workflow-correction",
+          deliveryFields +
+            area(
+              "reason",
+              L("Correction reason (min 5)", "Lý do điều chỉnh (tối thiểu 5)"),
+              "",
+              "required minlength=5 maxlength=10000",
+            ),
+          L(
+            "Record corrected delivery evidence",
+            "Ghi nhận chứng cứ giao nhận đã sửa",
+          ),
+          !ctx.can_approve,
+          L(
+            "Corrected GRN and invoice quantities and prices are compared again against the approved PO. The prior evidence and this reason are kept, and the workflow resumes in place.",
+            "Số lượng và đơn giá GRN/hóa đơn đã sửa được so lại với PO đã duyệt. Chứng cứ cũ và lý do được giữ; workflow tiếp tục tại chỗ.",
+          ),
+        ),
+    );
+  }
+  function supplementPanel(h, ctx) {
+    const request = h.requested_input;
+    if (!request) return "";
+    const missing = request.missing || [];
+    return card(
+      L("The model needs a business answer", "Model cần câu trả lời nghiệp vụ"),
+      `<div role="status"><p>${esc(request.question)}</p>` +
+        (missing.length
+          ? `<p><b>${esc(L("Missing", "Còn thiếu"))}:</b></p><ul>${missing
+              .map((item) => `<li>${esc(item)}</li>`)
+              .join("")}</ul>`
+          : "") +
+        (request.reason ? `<p>${esc(request.reason)}</p>` : "") +
+        `</div>` +
+        form(
+          "workflow-supplement",
+          area(
+            "answer",
+            L("Answer", "Câu trả lời"),
+            "",
+            "required minlength=1 maxlength=10000",
+          ) +
+            area(
+              "reason",
+              L(
+                "Reason and sources (optional)",
+                "Lý do và nguồn (không bắt buộc)",
+              ),
+              "",
+              "maxlength=10000",
+            ),
+          L("Send the business answer", "Gửi câu trả lời nghiệp vụ"),
+          !ctx.can_approve,
+          L(
+            "The answer is recorded with your identity and resumes the same workflow. It does not approve the next gate.",
+            "Câu trả lời được ghi cùng danh tính của bạn và tiếp tục đúng workflow này. Nó không duyệt cổng tiếp theo.",
+          ),
+        ),
     );
   }
   function wireFeedback(h, ctx, guard) {

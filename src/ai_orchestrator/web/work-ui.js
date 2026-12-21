@@ -8,7 +8,7 @@ window.WorkUI = (() => {
   const nf = value => new Intl.NumberFormat(state.lang === 'vi' ? 'vi-VN' : 'en-GB').format(value);
   const tone = status => ({completed:'success',failed:'danger',blocked:'danger',expired:'danger',
     canceled:'neutral',cancelled:'neutral',running:'info',assigned:'info',created:'neutral',
-    waiting_for_approval:'warning',waiting_for_input:'warning',pending:'warning'}[status] || 'neutral');
+    waiting_for_approval:'warning',needs_changes:'warning',waiting_for_input:'warning',pending:'warning'}[status] || 'neutral');
   function relative(iso) {
     const seconds=(Date.parse(iso)-Date.now())/1000;
     if(!Number.isFinite(seconds)) return '—';

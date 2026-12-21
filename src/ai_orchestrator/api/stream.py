@@ -429,10 +429,10 @@ async def ui(org: str | None = Query(default=None, max_length=64)) -> HTMLRespon
         .replace("__BUILD__", build_stamp)
         # The model provider behind Run. A console whose button promises "runs
         # on the free model" while the server answers with a scripted fake is
-        # the exact lie this product exists to kill: every task the chairman
-        # ran ended `output_contract_unmet` producing `proposal_count,
-        # scripted`, and nothing could ever have succeeded. The page wears the
-        # provider on its sleeve so the mode is never in doubt.
+        # the exact lie this product exists to kill. The fake now returns an
+        # explicit simulated deliverable for the three public templates, and a
+        # generic scripted answer elsewhere; the page wears the provider on its
+        # sleeve so no result can be mistaken for a live model run.
         .replace("__PROVIDER__", get_settings().model_provider_default)
     )
     return HTMLResponse(

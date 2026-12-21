@@ -266,6 +266,9 @@ $("runBtn").onclick = async () => {
     // screen did nothing: the task was created with nobody to do it.
     const chosen = $("scenario").value;
     const scenario = (state.scenarios || []).find((sc) => sc.key === chosen);
+    if (scenario?.direct_owner && !$("agent").value) {
+      throw new Error("Chọn người phụ trách HR đang hoạt động trước khi chạy mẫu này.");
+    }
     const sourceWorkflow = !!window.SourceUI?.isSourceWorkflow();
     if (!sourceWorkflow) window.SourceUI?.assertOrdinarySources(scenario, $("taskType").value);
     const ordinarySources = !sourceWorkflow && !!window.SourceUI?.hasOrdinarySources();
@@ -286,6 +289,14 @@ $("runBtn").onclick = async () => {
             input: {
               owning_department: scenario.agent_name,
               owning_office: scenario.office,
+              // Every chosen catalogue scenario sends its key. The server is
+              // the authority: it checks the brief and contract against the
+              // catalogue and stamps the identity the offline fixture requires.
+              // The browser never supplies factual fields or that identity.
+              scenario_key: scenario.key,
+              ...(scenario.synthetic === true ? {synthetic: true} : {}),
+              ...(scenario.information_scope === "provided_input_only"
+                ? {information_scope: "provided_input_only"} : {}),
             },
             expected_output_schema: scenario.expected_output_schema,
           }
@@ -421,6 +432,7 @@ $("scenario").onchange = () => {
   // Choosing catalogue/custom work restores its task contract; source selection
   // stays intact and must be explicitly cleared or used in a document workflow.
   if ($("sourceWorkflow")) $("sourceWorkflow").value = "";
+  if ($("sourceSop")) $("sourceSop").value = "";
   const sc = (state.scenarios || []).find((s) => s.key === $("scenario").value);
   const hint = $("scenarioHint");
   if (!sc) {
@@ -429,14 +441,21 @@ $("scenario").onchange = () => {
     return;
   }
   $("goal").value = sc.goal;
-  $("taskType").value = "coordination";
-  // Hand the work to the chief, so the tiers below are the ones who do it.
-  const chief = $("agent");
-  const match = [...chief.options].find((o) =>
-    /executive/i.test(o.textContent),
-  );
-  if (match) chief.value = match.value;
+  $("taskType").value = sc.direct_owner ? sc.task_type : "coordination";
+  const owner = $("agent");
+  // Department templates do real bounded work; legacy hierarchy exercises still
+  // start at the chief. Never silently route a missing HR owner to the chief.
+  const match = [...owner.options].find((o) => sc.direct_owner
+    ? o.textContent.split(" — ")[0].trim() === sc.agent_name
+    : /executive/i.test(o.textContent));
+  owner.value = match ? match.value : "";
+  if (sc.direct_owner && !match) {
+    UI.toast(tr("give.owner_missing", "Select an active HR owner before running this template."), {status: "danger"});
+  }
   hint.textContent =
+    (sc.synthetic ? "Dữ liệu giả lập · " : "") +
+    (sc.information_scope === "provided_input_only"
+      ? "Dùng dữ liệu mẫu trong brief; không tra cứu dữ liệu công ty. " : "") +
     tr("give.shouldback", "Should come back: ") + sc.deliverable;
   hint.hidden = false;
 };

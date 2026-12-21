@@ -16,7 +16,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from ai_orchestrator.api.deps import ApiContext, get_context
 from ai_orchestrator.api.health import bump
 from ai_orchestrator.approvals import ApprovalService
+from ai_orchestrator.domain.errors import PreconditionError, ValidationError
 from ai_orchestrator.domain.human_exceptions import approval_class
+from ai_orchestrator.persistence.base import utcnow
 from ai_orchestrator.persistence.models import Approval
 from ai_orchestrator.security.auth import ensure_local_operator
 
@@ -150,14 +152,30 @@ async def _decide(
         await ensure_local_operator(ctx.session, ctx.organization_id)
     service = ApprovalService(ctx.session, ctx.organization_id)
     requested = await service.get(approval_id)
+    if requested.expires_at is not None and requested.expires_at < utcnow():
+        # The service marks the row expired then raises. A plain raise would roll
+        # that write back and leave the page offering a button that can only
+        # fail; commit the expiry and its review-task recovery first.
+        await service.expire_stale()
+        await ctx.session.commit()
+        raise PreconditionError(
+            f"approval {approval_id} expired at {requested.expires_at.isoformat()}",
+            details={"expired_at": requested.expires_at.isoformat()},
+        )
+    if (requested.action_payload or {}).get("review_only") is True and body.needs_information:
+        # A review-only request has no agent turn waiting to answer a question:
+        # approving finalizes a stored draft, rejecting sends it back for a new
+        # source revision. Recording "needs information" here would leave the
+        # task waiting on an approval that can no longer be decided.
+        raise ValidationError(
+            "A draft review accepts approve or request changes, not a question to the agent"
+        )
     if requested.action_type == "agent.provision":
         from ai_orchestrator.application.agent_blueprints import AgentBlueprintService
 
         blueprints = AgentBlueprintService(ctx.session, ctx.organization_id)
         draft = await blueprints.get(str(requested.task_id), lock=True)
         if requested.action_payload != blueprints.payload(draft):
-            from ai_orchestrator.domain.errors import PreconditionError
-
             raise PreconditionError("Blueprint changed; review the latest revision")
     decision = await service.decide(
         approval_id,
@@ -195,20 +213,57 @@ async def _decide(
         from ai_orchestrator.domain.state_machines import Transition
         from ai_orchestrator.persistence.repositories.task import TaskRepository
 
+        review_only = (approval.action_payload or {}).get("review_only") is True
+        if (
+            body.needs_information
+            and not review_only
+            and approval.task_id
+            and approval.action_type == "task.continue"
+            and not approval.workflow_id
+        ):
+            question = body.note or "Please provide the information needed to continue."
+            asked = await TaskRepository(ctx.session, ctx.organization_id).transition(
+                str(approval.task_id), Transition.REQUEST_INPUT, error=question
+            )
+            # The normal clarification form reads waiting_for_input and shows
+            # `last_error`; keep the question in the output too so API consumers
+            # see the same request.
+            asked.output = {"request_input": {"question": question, "missing": []}}
+            asked.last_error = question[:20_000]
+            await ctx.session.flush()
+            result["task_waiting_for_input"] = True
         if approve:
             await service.verify_payload(approval_id, approval.action_payload or {})
         elif not body.needs_information:
-            await TaskRepository(ctx.session, ctx.organization_id).transition(
+            sent_back = await TaskRepository(ctx.session, ctx.organization_id).transition(
                 str(approval.task_id),
-                Transition.APPROVAL_REJECTED,
-                error=body.note or "A human refused the requested review",
-                failure_category="approval_rejected",
+                Transition.REQUEST_CHANGES if review_only else Transition.APPROVAL_REJECTED,
+                error=body.note or "A human requested changes to the draft",
+                failure_category=None if review_only else "approval_rejected",
             )
+            if review_only:
+                # The decision note is the reviewer's instruction. `transition`
+                # only persists `last_error` for a failure, so put the note on
+                # the task explicitly; otherwise the next screen shows generic
+                # copy and the person has to remember what they asked for.
+                sent_back.input = {
+                    **(sent_back.input or {}),
+                    "changes_requested": {
+                        "note": body.note or "A human requested changes to the draft",
+                        "by": str(ctx.actor.id),
+                        "at": utcnow().isoformat(),
+                    },
+                }
+                await ctx.session.flush()
+                result["changes_requested"] = True
         if not body.needs_information:
             # A worker must see the committed decision, not race this request.
+            # Requesting changes is not a reason to start the old task again; the
+            # next attempt is a new source revision.
             task_id = str(approval.task_id)
             await ctx.session.commit()
-            result["local_run"] = (await continue_goal(ctx.organization_id, task_id)).as_dict()
+            if not (review_only and not approve):
+                result["local_run"] = (await continue_goal(ctx.organization_id, task_id)).as_dict()
     if approve and not body.needs_information and approval.action_type == "agent.provision":
         result["provisioned"] = await blueprints.provision(approval_id, ctx.actor)
     if approval.action_type == "workflow.revision" and not body.needs_information:

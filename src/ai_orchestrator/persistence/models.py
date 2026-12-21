@@ -2198,6 +2198,40 @@ class Budget(Base):
     )
 
 
+class CampaignCeiling(Base):
+    """The durable upper bound for one RFQ campaign's physical calls.
+
+    `budget_ledger.campaign_id` counts admissions across tasks. This row is the
+    authority those admissions compare against. It is established once and is
+    never raised by a later task, revision, or settings change.
+    """
+
+    __tablename__ = "campaign_ceilings"
+
+    id: Mapped[str] = mapped_column(ID, primary_key=True)
+    organization_id: Mapped[str] = mapped_column(
+        ID, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    campaign_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    max_physical_calls: Mapped[int] = mapped_column(Integer, nullable=False)
+    established_task_id: Mapped[str | None] = mapped_column(ID)
+    created_at: Mapped[dt.datetime] = created_at_col()
+    updated_at: Mapped[dt.datetime] = updated_at_col()
+
+    __table_args__ = (
+        UniqueConstraint("organization_id", "id", name="uq_campaign_ceilings_org_id"),
+        UniqueConstraint(
+            "organization_id",
+            "campaign_id",
+            name="uq_campaign_ceilings_org_campaign",
+        ),
+        CheckConstraint(
+            "((max_physical_calls >= 1))",
+            name="calls_positive",
+        ),
+    )
+
+
 class BudgetLedgerEntry(Base):
     """Append-only. A correction is a reversing row, never an update."""
 
@@ -2216,6 +2250,34 @@ class BudgetLedgerEntry(Base):
     cost_usd: Mapped[float] = mapped_column(MONEY, nullable=False, default=0, server_default="0")
     model_used: Mapped[str | None] = mapped_column(SHORT)
     reverses_entry_id: Mapped[str | None] = mapped_column(ID)
+    #: One physical model submission. Nullable because rows written before
+    #: admission existed have no submission identity. The partial unique index
+    #: on (organization_id, submission_id, entry_type) makes a duplicate
+    #: reserve/commit/retain/release impossible, which is what lets a retry be
+    #: recognised instead of charged twice.
+    submission_id: Mapped[str | None] = mapped_column(ID)
+    #: What this submission actually was (model, payload, bounds, scope), not
+    #: just its id. A reused id with different content is a conflict, not a
+    #: duplicate delivery.
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    #: Always-written attribution. The FK columns above can only name rows the
+    #: short admission session can see; these may name an uncommitted row so a
+    #: task-filtered summary never loses a hold during the failure window.
+    attributed_task_id: Mapped[str | None] = mapped_column(ID)
+    attributed_execution_id: Mapped[str | None] = mapped_column(ID)
+    #: The operator-granted campaign this submission draws from, if any. Null for
+    #: ordinary work and historical rows. Counted across tasks so a revision
+    #: cannot mint a fresh campaign quota by becoming a new task.
+    campaign_id: Mapped[str | None] = mapped_column(String(120))
+    #: The `reserve` row this commit/release/retain settles.
+    reservation_entry_id: Mapped[str | None] = mapped_column(ID)
+    #: The accounting verdict recorded with a settlement (or `retained`).
+    accounting_status: Mapped[str | None] = mapped_column(SHORT)
+    #: Only on a `commit` row: how far the actual exceeded the hold. Persisted,
+    #: not only logged, so the console and reconciliation can show a reservation
+    #: basis that was too low instead of the overshoot vanishing into a warning.
+    overshoot_tokens: Mapped[int | None] = mapped_column(Integer)
+    overshoot_cost_usd: Mapped[float | None] = mapped_column(MONEY)
     note: Mapped[str] = mapped_column(LONG, default="", server_default="''")
     created_at: Mapped[dt.datetime] = created_at_col()
 
@@ -2229,6 +2291,11 @@ class BudgetLedgerEntry(Base):
             ["organization_id", "execution_id"],
             ["executions.organization_id", "executions.id"],
             name="fk_budget_ledger_execution_id_executions",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "reservation_entry_id"],
+            ["budget_ledger.organization_id", "budget_ledger.id"],
+            name="fk_budget_ledger_reservation_entry_id_budget_ledger",
         ),
         ForeignKeyConstraint(
             ["organization_id", "reverses_entry_id"],
@@ -2250,6 +2317,47 @@ class BudgetLedgerEntry(Base):
             "ix_budget_ledger_budget",
             "budget_id",
             "created_at",
+        ),
+        Index(
+            "uq_budget_ledger_submission_entry",
+            "organization_id",
+            "submission_id",
+            "entry_type",
+            unique=True,
+            postgresql_where=text(
+                "(submission_id IS NOT NULL)",
+            ),
+        ),
+        Index(
+            "ix_budget_ledger_reconciliation",
+            "organization_id",
+            "entry_type",
+            "created_at",
+            postgresql_where=text(
+                "((entry_type)::text = 'reserve'::text)",
+            ),
+        ),
+        Index(
+            "ix_budget_ledger_attributed_task",
+            "organization_id",
+            "attributed_task_id",
+            "created_at",
+        ),
+        Index(
+            "ix_budget_ledger_attributed_execution",
+            "organization_id",
+            "attributed_execution_id",
+            "created_at",
+        ),
+        Index(
+            "ix_budget_ledger_campaign",
+            "organization_id",
+            "campaign_id",
+            "entry_type",
+            "created_at",
+            postgresql_where=text(
+                "(campaign_id IS NOT NULL)",
+            ),
         ),
     )
 
@@ -2332,25 +2440,45 @@ class ModelUsage(Base):
     )
     task_id: Mapped[str | None] = mapped_column(ID)
     execution_id: Mapped[str | None] = mapped_column(ID)
+    #: The physical model submission this usage row settles. Nullable for rows
+    #: written before durable admission existed; a non-null value lets a summary
+    #: find a ledger commit whose business transaction rolled back before the
+    #: usage row was written.
+    submission_id: Mapped[str | None] = mapped_column(ID)
     agent_id: Mapped[str | None] = mapped_column(ID)
     model_profile: Mapped[str] = mapped_column(
         SHORT, nullable=False, default="default", server_default="default"
     )
     provider: Mapped[str] = mapped_column(SHORT, nullable=False)
     model_used: Mapped[str] = mapped_column(NAME, nullable=False)
-    input_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default="0"
+    # Nullable on purpose. `NULL` means "the provider's usage was quarantined or
+    # absent, so we do not know" — it is *not* a zero, and summing it must not
+    # silently treat an unknown call as free. `accounting_status` says which.
+    # There is deliberately no `server_default` on these: a server default of 0
+    # would win over an explicit `None` and turn an unknown call back into a
+    # free one, which is exactly the confusion this column exists to stop.
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    reasoning_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    cache_read_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    cost_usd: Mapped[float | None] = mapped_column(MONEY, nullable=True, default=None)
+    #: The arithmetic cost of the verified counts under the candidate's price
+    #: list. Kept next to `cost_usd` so an estimate is visibly an estimate.
+    estimated_cost_usd: Mapped[float | None] = mapped_column(MONEY, nullable=True, default=None)
+    #: measured (provider reported a billing cost) | estimated (we priced the
+    #: verified counts). NULL when the usage itself was not verified. The
+    #: migration created VARCHAR(16); keep the model explicit so the schema
+    #: comparison does not propose a widening.
+    cost_basis: Mapped[str | None] = mapped_column(String(16))
+    #: verified | quarantined | unknown. The accounting verdict, kept apart from
+    #: artifact quality: a valid artifact with a contradicting usage object is
+    #: still a valid artifact, and this column is how the ledger says so.
+    accounting_status: Mapped[str] = mapped_column(
+        SHORT, nullable=False, default="unknown", server_default="unknown"
     )
-    output_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default="0"
-    )
-    reasoning_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default="0"
-    )
-    cache_read_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default="0"
-    )
-    cost_usd: Mapped[float] = mapped_column(MONEY, nullable=False, default=0, server_default="0")
+    #: The provider's usage object, verbatim, so an auditor can see exactly what
+    #: was claimed even when it was not trusted.
+    raw_usage: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     # fallback | retry | primary: lets the evaluation harness tell a real pass
     # from a pass that only happened because a fallback engaged.
@@ -2379,6 +2507,11 @@ class ModelUsage(Base):
             name="fk_model_usage_task_id_tasks",
         ),
         Index(
+            "ix_model_usage_submission",
+            "organization_id",
+            "submission_id",
+        ),
+        Index(
             "ix_model_usage_agent",
             "organization_id",
             "agent_id",
@@ -2391,6 +2524,11 @@ class ModelUsage(Base):
         Index(
             "ix_model_usage_task",
             "task_id",
+        ),
+        CheckConstraint(
+            "(((accounting_status)::text = ANY ((ARRAY['verified'::character varying, "
+            "'quarantined'::character varying, 'unknown'::character varying])::text[])))",
+            name="accounting_status_known",
         ),
     )
 

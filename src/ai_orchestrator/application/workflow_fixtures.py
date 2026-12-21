@@ -160,6 +160,7 @@ def procurement_fixture() -> dict[str, Any]:
                 "legal_ref": "fixture:legal:" + supplier,
                 "financial_ref": "fixture:finance:" + supplier,
                 "hse_ref": "fixture:hse:" + supplier,
+                "quote_ref": "fixture:quotation:" + supplier,
                 "financial_health": "positive working capital",
                 "hse": "training and incident register supplied",
                 "quotes": [
@@ -185,10 +186,17 @@ def procurement_fixture() -> dict[str, Any]:
     return {
         "synthetic": True,
         "boss_brief": (
-            "Chuẩn bị đủ vật tư và NCC cho gói thử độc lập; chưa phát hành PO thật."
-            " Duyệt chất lượng và DOA mô phỏng, kiểm tra đủ BOQ, NCC không đỏ và 3-"
-            "way match."
+            "DỮ LIỆU HƯ CẤU. Chuẩn bị đủ vật tư và NCC cho gói thử độc lập; "
+            "chưa phát hành PO thật. Giữ đầy đủ cổng duyệt chất lượng và DOA theo "
+            "chế độ chạy, kiểm tra đủ BOQ, NCC không đỏ và 3-way match. "
+            "Mỗi dòng BOQ chọn báo giá rẻ nhất trong các NCC hợp lệ, không đỏ, "
+            "vật tư được QA chấp nhận và đáp ứng yêu cầu bắt buộc. Nếu bằng giá, "
+            "ưu tiên giao sớm hơn rồi bảo hành dài hơn. Đơn giá và tổng chỉ là "
+            "tiền hàng chưa VAT và chưa cước vận chuyển. Chưa có nguồn VAT/cước; "
+            "không tự tính thuế, tổng hóa đơn hoặc tổng phải thanh toán."
         ),
+        "boq_source": "fixture:boq:training-package-v1",
+        "material_review_owner": "Synthetic material review owner",
         "boq": materials,
         "suppliers": suppliers,
         "g3_date": "2026-12-01",

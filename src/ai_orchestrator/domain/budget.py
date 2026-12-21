@@ -111,6 +111,24 @@ ZERO = Money("0")
 
 
 @dataclass(frozen=True, slots=True)
+class ReservationOvershoot:
+    """How far a verified actual exceeded the hold taken before the call.
+
+    A non-zero value is not an error to hide with ``max(0, ...)``: it means the
+    reservation's basis was too low, so the committed spend is *larger* than the
+    hold. The actual is always committed; this record exists so the caller can
+    log it and so a wrong bound is visible instead of absorbed.
+    """
+
+    tokens: int = 0
+    cost_usd: Money = ZERO
+
+    @property
+    def exceeded(self) -> bool:
+        return self.tokens > 0 or self.cost_usd > ZERO
+
+
+@dataclass(frozen=True, slots=True)
 class ModelPricing:
     """USD per 1M tokens, as published by the provider."""
 
@@ -134,6 +152,22 @@ class ModelPricing:
         cost += usage.cache_read_tokens * self.cache_read_per_mtok / m
         cost += usage.cache_write_tokens * self.cache_write_per_mtok / m
         # Round once, at the end, to the precision the ledger stores.
+        return cost.quantize(_MONEY_QUANTUM, rounding="ROUND_HALF_UP")
+
+    def cost_ceiling(self, *, input_tokens: int, output_tokens: int) -> Money:
+        """The most a call can cost when the whole completion budget is spent.
+
+        ``output_tokens`` is the provider's completion budget, which includes
+        reasoning tokens even when the provider reports them separately. Price
+        all of it at the higher of the output and reasoning rates: a reservation
+        that assumed reasoning were free (``reasoning_tokens=0``) would under-hold
+        exactly the calls whose reasoning is billed at a premium.
+        """
+        rate = self.output_per_mtok
+        if self.reasoning_per_mtok is not None and self.reasoning_per_mtok > rate:
+            rate = self.reasoning_per_mtok
+        m = Decimal(1_000_000)
+        cost = input_tokens * self.input_per_mtok / m + output_tokens * rate / m
         return cost.quantize(_MONEY_QUANTUM, rounding="ROUND_HALF_UP")
 
 
@@ -208,6 +242,35 @@ class BudgetState:
         self.reserved_tokens = max(0, self.reserved_tokens - usage.total)
         self.reserved_cost_usd = max(Money("0"), self.reserved_cost_usd - Money(cost))
 
+    def settle(
+        self,
+        *,
+        reserved_tokens: int,
+        reserved_cost_usd: Money,
+        usage: TokenUsage,
+        cost: Money,
+    ) -> ReservationOvershoot:
+        """Settle one call from trusted verification.
+
+        The whole reservation for the call is released and the actual usage is
+        committed, so the unused part of a conservative hold returns to the
+        envelope. This is the *only* path that releases a reservation on its own;
+        a quarantined, unknown, timed-out or cancelled call keeps its hold until
+        an explicit audited settlement calls `release`.
+
+        Returns the amount by which the actual exceeded the hold. The spend is
+        always the actual — dropping the overage would understate the bill — but
+        a non-zero return says the reservation basis was wrong and must be seen.
+        """
+        self.reserved_tokens = max(0, self.reserved_tokens - max(0, reserved_tokens))
+        self.reserved_cost_usd = max(Money("0"), self.reserved_cost_usd - Money(reserved_cost_usd))
+        self.spent_tokens += usage.total
+        self.spent_cost_usd += Money(cost)
+        return ReservationOvershoot(
+            tokens=max(0, usage.total - max(0, reserved_tokens)),
+            cost_usd=max(ZERO, Money(cost) - Money(reserved_cost_usd)),
+        )
+
     def release(self, *, tokens: int = 0, cost_usd: Money = ZERO) -> None:
         """Give back an unused reservation (a failed or cancelled call)."""
         self.reserved_tokens = max(0, self.reserved_tokens - tokens)
@@ -244,6 +307,7 @@ __all__ = [
     "BudgetState",
     "ModelPricing",
     "Money",
+    "ReservationOvershoot",
     "TokenUsage",
     "can_afford",
     "estimate_cost",

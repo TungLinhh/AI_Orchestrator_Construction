@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
+
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
@@ -9,6 +12,7 @@ from sqlalchemy import select
 from ai_orchestrator.application.business_workflow import BusinessWorkflowService, create_workflow
 from ai_orchestrator.application.task_execution import TaskExecutionService
 from ai_orchestrator.application.workflow_fixtures import hiring_fixture, procurement_fixture
+from ai_orchestrator.application.workflow_schemas import artifact_schema
 from ai_orchestrator.approvals.service import ApprovalService
 from ai_orchestrator.domain.contracts import Actor, AgentResult, AgentResultStatus
 from ai_orchestrator.domain.enums import ActorType
@@ -32,19 +36,21 @@ class HiringFixtureRuntime:
         self.validator = validator
 
     async def execute(self, task, context, *, record_usage=None, **kwargs):
-        from ai_orchestrator.domain.business_workflow import RUBRIC_SPEC
         from ai_orchestrator.domain.hiring_process import JD_SECTIONS
 
         prior = task.input["prior"]
         key = self.stage.key
+        spec = [(row["key"], row["max_points"]) for row in task.input["brief"]["rubric_spec"]]
         if key == "jd":
             output = {
                 "sections": {
-                    name: "Synthetic MEP engineering duties and reviewed evidence."
+                    name: artifact_schema("jd")["properties"]["sections"]["properties"][name].get(
+                        "const", "Synthetic MEP engineering duties and reviewed evidence."
+                    )
                     for name in JD_SECTIONS
                 },
                 "requirements": ["Verified MEP engineering experience"],
-                "kpis": ["Clash reports reviewed by the technical owner"],
+                "kpis": [artifact_schema("jd")["properties"]["kpis"]["items"]["const"]],
             }
         elif key == "rubric":
             output = {
@@ -58,9 +64,9 @@ class HiringFixtureRuntime:
                         "poor": "Limited experience",
                         "evidence_required": "Exact CV quote",
                     }
-                    for k, w in RUBRIC_SPEC
+                    for k, w in spec
                 ],
-                "threshold": 70,
+                "threshold": task.input["brief"].get("rubric_threshold", 70),
                 "missing_evidence_rule": "Unverified evidence scores zero",
             }
         elif key == "scoring":
@@ -79,7 +85,7 @@ class HiringFixtureRuntime:
                                 else "",
                                 "reason": "Synthetic reference; model quality unmeasured",
                             }
-                            for k, _ in RUBRIC_SPEC
+                            for k, _ in spec
                         ],
                         "strengths": ["Evidence checked"],
                         "gaps": ["Verify during interview"],
@@ -218,8 +224,9 @@ async def test_all_hiring_stages_run_offline_with_actual_sandbox_files(
         )
 
 
+@pytest.mark.parametrize("role", ["MEP", "HR specialist"])
 async def test_live_synthetic_hiring_completes_with_real_gates_and_sandbox_onboarding(
-    prepared, db, tmp_path, monkeypatch
+    prepared, db, tmp_path, monkeypatch, role
 ):
     """A fictional live run keeps real human gates and synthetic provenance to the end.
 
@@ -239,6 +246,15 @@ async def test_live_synthetic_hiring_completes_with_real_gates_and_sandbox_onboa
     monkeypatch.setattr(hiring_intake, "DEV_DATA_DIR", tmp_path)
 
     brief = hiring_fixture()
+    if role != "MEP":
+        brief.update(
+            position=role,
+            rubric_threshold=80,
+            rubric_spec=[
+                {"key": "recruitment", "max_points": 60},
+                {"key": "employee_relations", "max_points": 40},
+            ],
+        )
     root = await create_workflow(
         prepared.session, prepared.organization_id, "mep_hiring", "live", brief
     )
@@ -328,6 +344,10 @@ async def test_live_synthetic_hiring_completes_with_real_gates_and_sandbox_onboa
     assert "SYNTHETIC" in report["summary"]["summary"]
     assert report["summary"]["onboarding"]["production_access"] is False
     assert report["summary"]["future_day_30_60_90_completed"] is False
+    if role != "MEP":
+        rubric = next(stage["output"] for stage in report["stages"] if stage["key"] == "rubric")
+        assert rubric["threshold"] == 80
+        assert {row["key"] for row in rubric["criteria"]} == {"recruitment", "employee_relations"}
     assert report["evidence"]["real_model_calls"] == 0
     assert report["evidence"]["fake_model_calls"] == 6
     folder = tmp_path / "recruitment" / prepared.organization_id / root / "onboarding"
@@ -535,9 +555,21 @@ class FixtureRuntime:
                 ],
             }
         else:
+            from ai_orchestrator.domain.procurement_negotiation import negotiation_facts
+
             output = {
-                "negotiation_record": ["Proposal only; no vendor agreement claimed"],
-                "commercial_conditions": ["Keep quoted price without a signed revised quotation"],
+                "material_options": negotiation_facts(brief, task.input["prior"]),
+                "proposed_actions": [
+                    {
+                        "material_id": brief["boq"][0]["material_id"],
+                        "supplier_id": task.input["prior"]["comparison"]["recommended_awards"][0][
+                            "supplier_id"
+                        ],
+                        "topic": "request_payment_terms",
+                        "status": "proposed_not_agreed",
+                    }
+                ],
+                "unresolved_terms": ["vat", "freight", "payment_terms", "incoterms"],
                 "risks": [],
             }
         self.validator(output)
@@ -626,7 +658,7 @@ async def test_live_run_stops_before_material_quality_approval_and_ordinary_run_
     assert again["status"] == "blocked"
 
 
-async def test_independent_invoice_mismatch_fails_and_cancels_remaining_work(prepared, db):
+async def test_invoice_mismatch_blocks_for_correction_without_cancelling_close(prepared, db):
     brief = procurement_fixture()
     for row in brief["delivery"]["invoice_lines"]:
         row["unit_price"] += 1
@@ -634,10 +666,244 @@ async def test_independent_invoice_mismatch_fails_and_cancels_remaining_work(pre
     report = await BusinessWorkflowService(
         db, prepared.organization_id, runtime_factory=FixtureRuntime
     ).run(root)
-    assert report["status"] == "failed"
-    assert next(s for s in report["stages"] if s["key"] == "three_way_match")["status"] == "failed"
-    assert next(s for s in report["stages"] if s["key"] == "close")["status"] == "canceled"
-    assert all(s["status"] in {"completed", "failed", "canceled"} for s in report["stages"])
+    assert report["status"] == "blocked", report
+    match = next(s for s in report["stages"] if s["key"] == "three_way_match")
+    assert match["status"] == "waiting_for_input"
+    assert match["output"]["awaiting_correction"] is True
+    assert match["output"]["conclusion"] == "not_matched"
+    assert {d["field"] for d in match["output"]["discrepancies"]} == {"unit_price"}
+    assert match["output"]["payment_executed"] is False
+    assert next(s for s in report["stages"] if s["key"] == "close")["status"] == "assigned"
+    assert report["correction"]["stage_key"] == "delivery"
+    assert all(s["status"] not in {"failed", "canceled"} for s in report["stages"]), report[
+        "stages"
+    ]
+
+
+@pytest.mark.parametrize("discrepancy", ["price", "grn_zero", "invoice_zero"])
+async def test_corrected_invoice_resumes_same_workflow_to_matched_and_close(
+    prepared, db, discrepancy
+):
+    brief = procurement_fixture()
+    good_delivery = copy.deepcopy(brief["delivery"])
+    if discrepancy == "price":
+        for row in brief["delivery"]["invoice_lines"]:
+            row["unit_price"] += 1
+    else:
+        document = "grn_lines" if discrepancy == "grn_zero" else "invoice_lines"
+        for row in brief["delivery"][document]:
+            row["quantity"] = 0
+    root = await new_run(prepared, brief=brief)
+    service = BusinessWorkflowService(db, prepared.organization_id, runtime_factory=FixtureRuntime)
+    report = await service.run(root)
+    assert report["status"] == "blocked"
+    actor = Actor(id="human-1", kind=ActorType.HUMAN, is_privileged_human=True)
+
+    evidence = good_delivery
+    with pytest.raises(PreconditionError, match="discrepancy changed"):
+        await service.correct_evidence(
+            root, "delivery", evidence, "Old tab", actor, expected_version="stale"
+        )
+    await service.correct_evidence(
+        root,
+        "delivery",
+        evidence,
+        "Invoice price was keyed wrongly",
+        actor,
+        expected_version=report["correction"]["version"],
+    )
+    with pytest.raises(PreconditionError):
+        await service.correct_evidence(
+            root, "delivery", evidence, "duplicate pending correction", actor
+        )
+    resumed = await service.run(root)
+    assert resumed["status"] == "completed", resumed
+    match = next(s for s in resumed["stages"] if s["key"] == "three_way_match")
+    assert match["output"]["matched"] is True
+    assert match["output"]["conclusion"] == "matched"
+    assert resumed["summary"]["payment_executed"] is False
+    assert resumed["summary"]["po_status"] == "draft_not_issued"
+    # The upstream model stages were not re-run: only the affected evidence re-derived.
+    assert resumed["evidence"]["fake_model_calls"] == 6
+    corrections = resumed["evidence_corrections"]
+    assert len(corrections) == 1
+    assert corrections[0]["actor"] == "human-1"
+    assert corrections[0]["previous_hash"] != corrections[0]["new_hash"]
+    assert corrections[0]["reason"].startswith("Invoice")
+    assert corrections[0]["superseded_match_hash"]
+    # A second correction is refused once nothing is waiting.
+    with pytest.raises(PreconditionError):
+        await service.correct_evidence(root, "delivery", evidence, "again please", actor)
+
+
+async def test_reuse_run_copies_only_validated_artifacts_from_identical_brief(prepared, db):
+    first = await new_run(prepared)
+    service = BusinessWorkflowService(db, prepared.organization_id, runtime_factory=FixtureRuntime)
+    initial = await service.run(first)
+    assert initial["status"] == "completed"
+    async with db.tenant_session(prepared.organization_id) as session:
+        second = await create_workflow(
+            session,
+            prepared.organization_id,
+            "procurement",
+            "simulation",
+            procurement_fixture(),
+            reuse_source=first,
+        )
+    result = await service.run(second)
+    assert result["status"] == "completed"
+    assert result["evidence"]["fake_model_calls"] == 0
+    reused = [s for s in result["stages"] if s.get("reused_from")]
+    assert len(reused) == 6
+
+
+async def test_model_stage_missing_input_pauses_then_supplement_completes(prepared, db):
+    import copy
+
+    class InputRequestRuntime:
+        name = "workflow_evidence"
+
+        def __init__(self, stage, validator):
+            self.stage = stage
+            self.validator = validator
+
+        async def execute(self, task, context, *, record_usage=None, **kwargs):
+            if self.stage.key != "plan":
+                return await FixtureRuntime(self.stage, self.validator).execute(
+                    task, context, record_usage=record_usage
+                )
+            supplement = task.input.get("requested_input_supplement") or []
+            if not supplement:
+                return AgentResult(
+                    status=AgentResultStatus.NEEDS_INPUT,
+                    task_id=task.task_id,
+                    execution_id=task.execution_id,
+                    summary="Cần công suất động cơ cho PUMP-01",
+                    output={
+                        "request_input": {
+                            "question": "Cần công suất động cơ cho PUMP-01",
+                            "missing": ["motor_power"],
+                            "reason": "BOQ không nêu công suất động cơ",
+                        }
+                    },
+                )
+            if len(supplement) == 1:
+                return AgentResult(
+                    status=AgentResultStatus.NEEDS_INPUT,
+                    task_id=task.task_id,
+                    execution_id=task.execution_id,
+                    summary="Cần xác nhận điện áp",
+                    output={
+                        "request_input": {
+                            "question": "Điện áp bao nhiêu?",
+                            "missing": ["voltage"],
+                            "reason": "Cần xác nhận",
+                        }
+                    },
+                )
+            answer = supplement[0]["answer"]
+            assert supplement[1]["answer"] == "380 V"
+            brief = task.input["brief"]
+            output = {
+                "material_plan": [
+                    {
+                        "material_id": m["material_id"],
+                        "quantity": m["quantity"],
+                        "technical_spec": m["technical_spec"],
+                        "long_lead": m["long_lead"],
+                    }
+                    for m in brief["boq"]
+                ],
+                "schedule": [
+                    "Theo tiến độ G3",
+                    f"Bổ sung PUMP-01: {answer}; {supplement[1]['answer']}",
+                ],
+                "missing_information": [],
+            }
+            # A clarification adds a source-attributed fact; it must not replace
+            # an immutable BOQ specification behind the reviewer's back.
+            changed = copy.deepcopy(output)
+            next(r for r in changed["material_plan"] if r["material_id"] == "PUMP-01")[
+                "technical_spec"
+            ] = answer
+            with pytest.raises(ValueError, match="must equal the BOQ"):
+                self.validator(changed)
+            self.validator(output)
+            if record_usage:
+                await record_usage(
+                    ModelResponse(provider="unit-fake", model_used="input-request-fixture")
+                )
+            return AgentResult(
+                status=AgentResultStatus.COMPLETED,
+                task_id=task.task_id,
+                execution_id=task.execution_id,
+                summary="Plan completed with the supplied specification",
+                output=output,
+            )
+
+    root = await new_run(prepared)
+    service = BusinessWorkflowService(
+        db, prepared.organization_id, runtime_factory=InputRequestRuntime
+    )
+    report = await service.run(root)
+    assert report["status"] == "blocked", report
+    assert report["requested_input"]["stage_key"] == "plan"
+    assert "PUMP-01" in report["requested_input"]["question"]
+    assert next(s for s in report["stages"] if s["key"] == "plan")["status"] == (
+        "waiting_for_input"
+    )
+    actor = Actor(id="human-2", kind=ActorType.HUMAN, is_privileged_human=True)
+    again = await service.run(root)
+    assert again["requested_input"] == report["requested_input"]
+    submissions = await asyncio.gather(
+        *(
+            service.supply_input(
+                root,
+                "plan",
+                "Động cơ bơm 15 kW",
+                "Bổ sung từ hồ sơ kỹ thuật",
+                actor,
+                expected_version=report["requested_input"]["version"],
+            )
+            for _ in range(2)
+        ),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(value, dict) for value in submissions) == 1
+    assert sum(isinstance(value, PreconditionError) for value in submissions) == 1
+    with pytest.raises(PreconditionError):
+        await service.supply_input(root, "plan", "another answer", "duplicate pending", actor)
+    second_question = await service.run(root)
+    assert second_question["requested_input"]["question"] == "Điện áp bao nhiêu?"
+    assert (await service.run(root))["requested_input"] == second_question["requested_input"]
+    with pytest.raises(PreconditionError, match="question changed"):
+        await service.supply_input(
+            root,
+            "plan",
+            "stale answer",
+            "Old tab",
+            actor,
+            expected_version=report["requested_input"]["version"],
+        )
+    await service.supply_input(
+        root,
+        "plan",
+        "380 V",
+        "Xác nhận điện áp",
+        actor,
+        expected_version=second_question["requested_input"]["version"],
+    )
+    resumed = await service.run(root)
+    assert resumed["status"] == "completed", resumed
+    assert len(resumed["model_supplements"]["plan"]) == 2
+    plan_output = next(s for s in resumed["stages"] if s["key"] == "plan")["output"]
+    pump = next(r for r in plan_output["material_plan"] if r["material_id"] == "PUMP-01")
+    assert pump["technical_spec"] == next(
+        r["technical_spec"] for r in procurement_fixture()["boq"] if r["material_id"] == "PUMP-01"
+    )
+    assert any("Động cơ bơm 15 kW; 380 V" in row for row in plan_output["schedule"])
+    assert resumed["model_supplements"]["plan"][0]["answer"] == "Động cơ bơm 15 kW"
+    assert resumed["model_supplements"]["plan"][0]["actor"] == "human-2"
 
 
 async def test_report_cannot_cross_tenants(prepared, other_tenant, db):
@@ -658,34 +924,6 @@ async def test_execution_finish_after_reload_handles_numeric_zero_and_increment(
             eid, status="completed", cost_usd=0.001
         )
         assert float(row.cost_usd) == 0.001
-
-
-async def test_failed_run_reuses_only_validated_artifacts_from_identical_brief(prepared, db):
-    brief = procurement_fixture()
-    for row in brief["delivery"]["invoice_lines"]:
-        row["unit_price"] += 1
-    first = await new_run(prepared, brief=brief)
-    old = await BusinessWorkflowService(
-        db, prepared.organization_id, runtime_factory=FixtureRuntime
-    ).run(first)
-    assert old["status"] == "failed"
-    async with db.tenant_session(prepared.organization_id) as session:
-        second = await create_workflow(
-            session,
-            prepared.organization_id,
-            "procurement",
-            "simulation",
-            brief,
-            reuse_source=first,
-        )
-    result = await BusinessWorkflowService(
-        db, prepared.organization_id, runtime_factory=FixtureRuntime
-    ).run(second)
-    assert result["status"] == "failed"  # same bad invoice cannot be repaired by reuse
-    assert result["evidence"]["fake_model_calls"] == 0
-    reused = [s for s in result["stages"] if s.get("reused_from")]
-    assert len(reused) == 6
-    assert next(s for s in result["stages"] if s["key"] == "three_way_match")["status"] == "failed"
 
 
 @pytest.mark.parametrize("tamper", [False, True])
@@ -938,7 +1176,11 @@ async def test_same_brief_does_not_reuse_artifact_whose_source_input_changed(pre
     assert comparison["status"] == "completed"
     assert comparison["reused_from"] is None
     assert retried["evidence"]["fake_model_calls"] == 1
-    assert retried["status"] == "failed"
+    # The bad invoice no longer fails the run: it blocks for correction.
+    assert retried["status"] == "blocked"
+    assert next(s for s in retried["stages"] if s["key"] == "three_way_match")["status"] == (
+        "waiting_for_input"
+    )
 
 
 async def test_cancel_after_a_recorded_model_call_settles_every_execution(prepared, db):
@@ -1165,7 +1407,10 @@ async def test_hiring_waits_for_a_revision_when_no_candidate_can_be_selected(
         assert len(audit) == 1
 
 
-async def test_structured_revision_requires_approval_and_keeps_old_evidence(prepared, db):
+@pytest.mark.parametrize("custom_role", [False, True])
+async def test_structured_revision_requires_approval_and_keeps_old_evidence(
+    prepared, db, custom_role
+):
     import copy
 
     from ai_orchestrator.application.business_workflow import payload_hash
@@ -1184,11 +1429,22 @@ async def test_structured_revision_requires_approval_and_keeps_old_evidence(prep
     ).scalar_one()
     actor = Actor(id=user.id, kind=ActorType.HUMAN, is_privileged_human=True)
     brief = hiring_fixture()
+    if custom_role:
+        brief.update(
+            position="HR specialist",
+            rubric_threshold=80,
+            rubric_spec=[
+                {"key": "recruitment", "label": "Tuyển dụng", "max_points": 60},
+                {"key": "employee_relations", "label": "Quan hệ lao động", "max_points": 40},
+            ],
+        )
     root = await create_workflow(
         prepared.session, prepared.organization_id, "mep_hiring", "simulation", brief
     )
     service = WorkflowRevisions(prepared.session, prepared.organization_id)
-    edited = HiringBrief.model_validate({k: brief[k] for k in HiringBrief.model_fields})
+    edited = HiringBrief.model_validate(
+        {k: brief[k] for k in HiringBrief.model_fields if k in brief}
+    )
     edited.salary_max = 40000000
     before = copy.deepcopy(brief)
     proposal = await service.propose(
@@ -1223,6 +1479,10 @@ async def test_structured_revision_requires_approval_and_keeps_old_evidence(prep
     new = await prepared.session.get(Task, replacement["id"])
     assert source.input["brief"] == before
     assert new.input["brief"]["salary_max"] == 40000000
+    if custom_role:
+        assert new.input["brief"]["position"] == "HR specialist"
+        assert new.input["brief"]["rubric_spec"] == before["rubric_spec"]
+        assert new.input["brief"]["rubric_threshold"] == 80
     assert (
         not {"interview_technical", "interview_hr", "offer_acceptance", "onboarding_evidence"}
         & new.input["brief"].keys()
@@ -1740,4 +2000,636 @@ async def test_interview_evidence_api_requires_received_candidate_id_not_filenam
         root = await session.get(Task, root_id)
         assert (
             root.input["brief"]["interview_technical"]["transcripts"][0]["candidate_id"] == second
+        )
+
+
+async def test_hr_role_intake_preserves_custom_rubric_and_rejects_invalid_before_task_creation(
+    client, prepared, db
+):
+    from tests.integration.test_console_management import _human_headers
+
+    headers = await _human_headers(prepared)
+    brief = {
+        "position": "Chuyên viên nhân sự",
+        "boss_brief": (
+            "Recruit a HR specialist for recruitment and employee relations; "
+            "require source evidence."
+        ),
+        "salary_min": 15000000,
+        "salary_max": 20000000,
+        "start_date": "2026-11-01",
+        "rubric_threshold": 80,
+        "rubric_spec": [
+            {"key": "criterion_0", "label": "Tuyển dụng", "max_points": 60},
+            {"key": "criterion_1", "label": "Quan hệ lao động", "max_points": 40},
+        ],
+    }
+    for changes in (
+        {"rubric_spec": None},
+        {"rubric_spec": []},
+        {"rubric_threshold": True},
+        {"rubric_spec": [{"key": "bad", "max_points": 99}]},
+    ):
+        response = await client.post(
+            "/api/v1/workflows/hiring", json={**brief, **changes}, headers=headers
+        )
+        assert response.status_code == 422, response.text
+    response = await client.post("/api/v1/workflows/hiring", json=brief, headers=headers)
+    assert response.status_code == 201, response.text
+    async with db.tenant_session(prepared.organization_id) as session:
+        root = await session.get(Task, response.json()["id"])
+        assert root.input["brief"]["rubric_spec"] == brief["rubric_spec"]
+        assert root.input["brief"]["rubric_threshold"] == 80
+        assert "Chuyên viên nhân sự" in root.title
+        assert "MEP" not in root.title
+        assert root.status == "assigned"
+
+
+async def test_workflow_export_preserves_full_draft_and_cannot_cross_tenants(
+    client, prepared, db, other_tenant
+):
+    from tests.integration.api_client import auth_headers
+    from tests.integration.test_console_management import _human_headers
+
+    headers = await _human_headers(prepared)
+    root = await create_workflow(
+        prepared.session, prepared.organization_id, "mep_hiring", "live", hiring_fixture()
+    )
+    await prepared.commit()
+    service = BusinessWorkflowService(
+        db, prepared.organization_id, runtime_factory=HiringFixtureRuntime
+    )
+    report = await service.run(root)
+    headcount = next(stage for stage in report["stages"] if stage["key"] == "headcount_review")
+    await _approve_gate(
+        db, prepared.organization_id, headcount["id"], "Synthetic review of headcount only"
+    )
+    report = await service.run(root)
+    assert report["status"] == "blocked"
+    assert (
+        next(stage for stage in report["stages"] if stage["key"] == "jd_review")["status"]
+        == "waiting_for_approval"
+    )
+    # Preserve a long stored artifact without regeneration, pagination or truncation.
+    long_text = "Source-grounded draft: " + ("Phối hợp nhân sự và kiểm tra nguồn. " * 400)
+    async with db.tenant_session(prepared.organization_id) as session:
+        jd = await session.scalar(
+            select(Task).where(
+                Task.organization_id == prepared.organization_id,
+                Task.parent_task_id == root,
+                Task.input["stage_key"].astext == "jd",
+            )
+        )
+        jd.output = {**jd.output, "requirements": [long_text]}
+        await session.commit()
+    response = await client.get(
+        "/api/v1/workflows/" + root + "/artifacts/download", headers=headers
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "private, no-store"
+    assert "attachment" in response.headers["content-disposition"]
+    assert "text/markdown" in response.headers["content-type"]
+    assert long_text in response.text
+    assert "State: blocked" in response.text
+    assert "Status: waiting_for_approval" in response.text
+    assert "Human approval recorded: false" in response.text
+    assert "Human approval recorded: true" in response.text
+    assert "Approval actor ID: " in response.text
+    assert "does not establish that a named person independently reviewed" in response.text
+    assert "development no-auth actors" in response.text
+    assert "synthetic: true" in response.text
+    assert "không phải offer đã gửi" in response.text
+    assert "ONX-BO-HR-SOP-004" in response.text
+    forbidden = await client.get(
+        "/api/v1/workflows/" + root + "/artifacts/download",
+        headers=auth_headers(other_tenant.organization_id),
+    )
+    assert forbidden.status_code == 404, forbidden.text
+
+
+async def test_hiring_retry_resets_bound_human_evidence_and_reuses_only_unchanged_inputs(
+    client, prepared, db, tmp_path, monkeypatch
+):
+    from ai_orchestrator.application import business_workflow, hiring_intake
+    from ai_orchestrator.application.hiring_intake import receive_cv
+    from tests.integration.test_console_management import _human_headers
+
+    monkeypatch.setattr(business_workflow, "DEV_DATA_DIR", tmp_path)
+    monkeypatch.setattr(hiring_intake, "DEV_DATA_DIR", tmp_path)
+    headers = await _human_headers(prepared)
+
+    class FailOnboarding(HiringFixtureRuntime):
+        async def execute(self, task, context, **kwargs):
+            if self.stage.key == "onboarding_plan":
+                raise ValueError("Deliberate failure after reviewed offer")
+            return await super().execute(task, context, **kwargs)
+
+    brief = hiring_fixture()
+    root = await create_workflow(
+        prepared.session, prepared.organization_id, "mep_hiring", "live", brief
+    )
+    await prepared.commit()
+    service = BusinessWorkflowService(db, prepared.organization_id, runtime_factory=FailOnboarding)
+    report = await service.run(root)
+    for _ in range(30):
+        if report["status"] == "failed":
+            break
+        active = next(s for s in report["stages"] if s["status"] != "completed")
+        if active["status"] == "waiting_for_approval":
+            await _approve_gate(
+                db, prepared.organization_id, active["id"], "Synthetic retry regression"
+            )
+        elif active["key"] == "cv_intake":
+            async with db.tenant_session(prepared.organization_id) as session:
+                human = await session.scalar(
+                    select(User).where(
+                        User.organization_id == prepared.organization_id,
+                        User.is_privileged.is_(True),
+                    )
+                )
+                actor = Actor(id=human.id, kind=ActorType.HUMAN, is_privileged_human=True)
+                for cv in brief["test_cvs"]:
+                    await receive_cv(
+                        session,
+                        prepared.organization_id,
+                        root,
+                        filename=cv["filename"],
+                        content=cv["text"].encode(),
+                        synthetic=True,
+                        actor=actor,
+                    )
+                await session.commit()
+        else:
+            raise AssertionError(active)
+        offer = next(s for s in report["stages"] if s["key"] == "offer")
+        if offer["status"] == "completed":
+            async with db.tenant_session(prepared.organization_id) as session:
+                source = await session.get(Task, root)
+                acceptance = {
+                    **source.input["brief"]["offer_acceptance"],
+                    "offer_hash": offer["artifact_hash"],
+                }
+                source.input = {
+                    **source.input,
+                    "brief": {**source.input["brief"], "offer_acceptance": acceptance},
+                }
+                await session.commit()
+        report = await service.run(root)
+    assert report["status"] == "failed", report
+    assert (
+        next(s for s in report["stages"] if s["key"] == "offer_acceptance")["status"] == "completed"
+    )
+    response = await client.post(f"/api/v1/workflows/{root}/retry", headers=headers)
+    assert response.status_code == 201, response.text
+    retry_id = response.json()["id"]
+    evidence_keys = {
+        "interview_technical",
+        "interview_hr",
+        "offer_acceptance",
+        "onboarding_evidence",
+    }
+    async with db.tenant_session(prepared.organization_id) as session:
+        source = await session.get(Task, root)
+        retry = await session.get(Task, retry_id)
+        assert "offer_acceptance" in source.input["brief"]
+        assert not evidence_keys & retry.input["brief"].keys()
+    fresh_service = BusinessWorkflowService(
+        db, prepared.organization_id, runtime_factory=HiringFixtureRuntime
+    )
+    fresh = await fresh_service.run(retry_id)
+    for key in ("headcount_review", "jd_review", "rubric_review"):
+        gate = next(s for s in fresh["stages"] if s["key"] == key)
+        assert gate["status"] == "waiting_for_approval"
+        await _approve_gate(
+            db, prepared.organization_id, gate["id"], "Fresh synthetic review; never inherited"
+        )
+        fresh = await fresh_service.run(retry_id)
+    assert {s["key"] for s in fresh["stages"] if s["reused_from"]} == {"jd", "rubric"}
+    assert (
+        next(s for s in fresh["stages"] if s["key"] == "cv_intake")["status"] == "waiting_for_input"
+    )
+    assert all(s["output"] == {} for s in fresh["stages"] if s["key"] in evidence_keys)
+    # Re-upload the original CV documents, then prove each interview and the
+    # acceptance pause again rather than replaying old bound evidence.
+    async with db.tenant_session(prepared.organization_id) as session:
+        for cv in brief["test_cvs"]:
+            await receive_cv(
+                session,
+                prepared.organization_id,
+                retry_id,
+                filename=cv["filename"],
+                content=cv["text"].encode(),
+                synthetic=True,
+                actor=actor,
+            )
+        await session.commit()
+    fresh = await fresh_service.run(retry_id)
+    requested = []
+    for _ in range(15):
+        active = next(s for s in fresh["stages"] if s["status"] != "completed")
+        if active["status"] == "waiting_for_approval":
+            await _approve_gate(
+                db, prepared.organization_id, active["id"], "Fresh review of retry artifacts"
+            )
+        elif active["key"] in {"interview_technical", "interview_hr", "offer_acceptance"}:
+            assert active["status"] == "waiting_for_input"
+            requested.append(active["key"])
+            if active["key"] == "offer_acceptance":
+                break
+            async with db.tenant_session(prepared.organization_id) as session:
+                task = await session.get(Task, retry_id)
+                task.input = {
+                    **task.input,
+                    "brief": {
+                        **task.input["brief"],
+                        active["key"]: copy.deepcopy(brief[active["key"]]),
+                    },
+                }
+                await session.commit()
+        else:
+            raise AssertionError(active)
+        fresh = await fresh_service.run(retry_id)
+    assert requested == ["interview_technical", "interview_hr", "offer_acceptance"]
+    old_gate_ids = {s["id"] for s in report["stages"] if s["key"].endswith("review")}
+    new_gate_ids = {s["id"] for s in fresh["stages"] if s["key"].endswith("review")}
+    assert len(old_gate_ids) == len(new_gate_ids) == 7
+    assert old_gate_ids.isdisjoint(new_gate_ids)
+    async with db.tenant_session(prepared.organization_id) as session:
+        changed = {**brief, "salary_max": brief["salary_max"] + 1}
+        changed_id = await create_workflow(
+            session, prepared.organization_id, "mep_hiring", "live", changed, reuse_source=root
+        )
+    changed_report = await fresh_service.run(changed_id)
+    gate = next(s for s in changed_report["stages"] if s["key"] == "headcount_review")
+    await _approve_gate(db, prepared.organization_id, gate["id"], "Changed business brief")
+    changed_report = await fresh_service.run(changed_id)
+    assert changed_report["status"] == "failed"
+    assert "identical brief" in changed_report["error"]
+
+
+async def test_simulation_retry_preserves_explicitly_synthetic_fixture_evidence(prepared):
+    brief = hiring_fixture()
+    original = copy.deepcopy(brief)
+    source = await create_workflow(
+        prepared.session, prepared.organization_id, "mep_hiring", "simulation", brief
+    )
+    retry_id = await create_workflow(
+        prepared.session,
+        prepared.organization_id,
+        "mep_hiring",
+        "simulation",
+        brief,
+        reuse_source=source,
+    )
+    retry = await prepared.session.get(Task, retry_id)
+    assert retry.input["brief"] == original
+    assert retry.input["mode"] == "simulation"
+    assert retry.input["brief"]["synthetic"] is True
+    assert brief == original
+
+
+async def test_completed_procurement_retry_revalidates_reuse_and_requires_fresh_gates_and_delivery(
+    prepared, db, client
+):
+    from tests.integration.test_console_management import _human_headers
+
+    brief = procurement_fixture()
+    root = await new_run(prepared, "live", brief)
+    service = BusinessWorkflowService(db, prepared.organization_id, runtime_factory=FixtureRuntime)
+    original = await service.run(root)
+    for key in ("material_review", "award_review"):
+        gate = next(s for s in original["stages"] if s["key"] == key)
+        await _approve_gate(db, prepared.organization_id, gate["id"], "Original synthetic review")
+        original = await service.run(root)
+    assert original["status"] == "completed"
+    old_gate_ids = {
+        s["id"] for s in original["stages"] if s["key"] in {"material_review", "award_review"}
+    }
+    old_negotiation = next(s for s in original["stages"] if s["key"] == "negotiation")
+    async with db.tenant_session(prepared.organization_id) as session:
+        task = await session.get(Task, old_negotiation["id"])
+        task.output = {
+            "negotiation_record": ["NCC A is the only eligible supplier for PIPE and PUMP"],
+            "commercial_conditions": ["No evidence of supplier agreement"],
+            "risks": [],
+        }
+    headers = await _human_headers(prepared)
+    response = await client.post(f"/api/v1/workflows/{root}/retry", json={}, headers=headers)
+    assert response.status_code == 201, response.text
+    retry_id = response.json()["id"]
+    repeated = await client.post(f"/api/v1/workflows/{root}/retry", json={}, headers=headers)
+    assert repeated.json()["id"] == retry_id
+    assert repeated.json()["already_active"] is True
+    async with db.tenant_session(prepared.organization_id) as session:
+        retry_root = await session.get(Task, retry_id)
+        assert "delivery" not in retry_root.input["brief"]
+        source_root = await session.get(Task, root)
+        assert source_root.input["brief"]["delivery"] == brief["delivery"]
+        assert source_root.status == "completed"
+    retry_report = await service.run(retry_id)
+    for key in ("material_review", "award_review"):
+        gate = next(s for s in retry_report["stages"] if s["key"] == key)
+        assert gate["id"] not in old_gate_ids
+        assert gate["status"] == "waiting_for_approval"
+        await _approve_gate(db, prepared.organization_id, gate["id"], "Fresh synthetic review")
+        retry_report = await service.run(retry_id)
+    assert retry_report["status"] == "blocked"
+    assert (
+        next(s for s in retry_report["stages"] if s["key"] == "delivery")["status"]
+        == "waiting_for_input"
+    )
+    model_stages = [
+        s
+        for s in retry_report["stages"]
+        if s["key"] in {"plan", "rfq", "qualification", "quality", "comparison", "negotiation"}
+    ]
+    assert all(s["reused_from"] for s in model_stages if s["key"] != "negotiation")
+    negotiation = next(s for s in model_stages if s["key"] == "negotiation")
+    assert negotiation["reused_from"] is None
+    assert len(negotiation["output"]["material_options"][0]["eligible_supplier_ids"]) == 2
+    assert retry_report["evidence"]["fake_model_calls"] == 1
+    assert retry_report["evidence"]["real_model_calls"] == 0
+
+
+async def test_procurement_structured_revision_renews_gates_and_preserves_lineage(prepared):
+    from ai_orchestrator.application.business_workflow import payload_hash
+    from ai_orchestrator.application.workflow_revisions import WorkflowRevisions
+    from ai_orchestrator.domain.procurement_intake import ProcurementIntake
+    from tests.integration.test_console_management import _human_headers
+
+    await _human_headers(prepared)
+    users = list(
+        (
+            await prepared.session.scalars(
+                select(User).where(
+                    User.organization_id == prepared.organization_id, User.is_privileged.is_(True)
+                )
+            )
+        ).all()
+    )
+    proposer = next(user for user in users if user.email == "console-review@example.test")
+    checker = next(user for user in users if user.id != proposer.id)
+    actor = Actor(id=proposer.id, kind=ActorType.HUMAN, is_privileged_human=True)
+    reviewer = Actor(id=checker.id, kind=ActorType.HUMAN, is_privileged_human=True)
+    brief = procurement_fixture()
+    root_id = await create_workflow(
+        prepared.session, prepared.organization_id, "procurement", "live", brief
+    )
+    source = await prepared.session.get(Task, root_id)
+    source.input = {
+        **source.input,
+        "physical_call_campaign": "revision-existing",
+        "physical_campaign_call_cap": 3,
+        "physical_call_cap": 2,
+    }
+    edited = ProcurementIntake.model_validate(
+        {key: value for key, value in brief.items() if key in ProcurementIntake.model_fields}
+    )
+    edited.material_review_owner = "New synthetic material reviewer"
+    before = copy.deepcopy(source.input)
+    service = WorkflowRevisions(prepared.session, prepared.organization_id)
+    proposal = await service.propose(
+        root_id,
+        edited,
+        payload_hash(brief),
+        "Change material review owner for the revised package",
+        actor,
+    )
+    assert proposal["snapshot"]["workflow_kind"] == "procurement"
+    assert proposal["snapshot"]["affected_stages"]
+    assert "delivery" not in proposal["snapshot"]["brief"]
+    with pytest.raises(PreconditionError, match="human must approve"):
+        await service.apply(proposal["approval_id"], actor)
+    await ApprovalService(prepared.session, prepared.organization_id).decide(
+        proposal["approval_id"], approve=True, approver=reviewer
+    )
+    result = await service.apply(proposal["approval_id"], actor)
+    assert await service.apply(proposal["approval_id"], actor) == result
+    replacement = await prepared.session.get(Task, result["id"])
+    assert source.input == before
+    assert replacement.input["business_workflow"] == "procurement"
+    assert replacement.input["mode"] == "live"
+    assert replacement.input["brief"]["material_review_owner"] == edited.material_review_owner
+    assert "delivery" not in replacement.input["brief"]
+    assert replacement.input["revision_of"] == source.id
+    assert replacement.input["revision_source_hash"] == payload_hash(brief)
+    assert replacement.input["physical_call_campaign"] == "revision-existing"
+    assert replacement.input["physical_campaign_call_cap"] == 3
+    assert replacement.input["physical_call_cap"] == 2
+    assert replacement.status == "assigned" and result["started"] is False
+    assert not list(
+        (
+            await prepared.session.scalars(
+                select(Approval).where(
+                    Approval.organization_id == prepared.organization_id,
+                    Approval.task_id == replacement.id,
+                )
+            )
+        ).all()
+    )
+
+
+async def test_procurement_revision_api_rejects_hiring_brief(client, prepared):
+    from ai_orchestrator.application.business_workflow import payload_hash
+    from tests.integration.test_console_management import _human_headers
+
+    headers = await _human_headers(prepared)
+    brief = procurement_fixture()
+    root = await create_workflow(
+        prepared.session, prepared.organization_id, "procurement", "simulation", brief
+    )
+    await prepared.commit()
+    hiring = hiring_fixture()
+    response = await client.post(
+        f"/api/v1/workflows/{root}/revisions",
+        headers=headers,
+        json={
+            "brief": {
+                key: hiring[key]
+                for key in ("position", "boss_brief", "salary_min", "salary_max", "start_date")
+            },
+            "expected_hash": payload_hash(brief),
+            "reason": "Wrong workflow kind must be rejected",
+        },
+    )
+    assert response.status_code == 422, response.text
+
+
+async def test_procurement_revision_api_validates_source_hash_and_returns_review(client, prepared):
+    from ai_orchestrator.application.business_workflow import payload_hash
+    from ai_orchestrator.domain.procurement_intake import ProcurementIntake
+    from tests.integration.test_console_management import _human_headers
+
+    headers = await _human_headers(prepared)
+    brief = procurement_fixture()
+    root = await create_workflow(
+        prepared.session, prepared.organization_id, "procurement", "simulation", brief
+    )
+    await prepared.commit()
+    detail = await client.get(f"/api/v1/workflows/{root}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    source = detail.json()
+    assert len(source["brief"]["boq"]) == 3
+    assert len(source["brief"]["suppliers"]) == 3
+    assert "delivery" not in source["brief"]
+    assert source["brief_hash"] == payload_hash(brief)
+    ProcurementIntake.model_validate(source["brief"])
+    changed = {key: value for key, value in brief.items() if key in ProcurementIntake.model_fields}
+    changed["material_review_owner"] = "Replacement synthetic procurement reviewer"
+    body = {
+        "brief": changed,
+        "expected_hash": "a" * 64,
+        "reason": "New procurement reviewer requested by the project team",
+    }
+    stale = await client.post(f"/api/v1/workflows/{root}/revisions", headers=headers, json=body)
+    assert stale.status_code == 409, stale.text
+    body["expected_hash"] = payload_hash(brief)
+    response = await client.post(f"/api/v1/workflows/{root}/revisions", headers=headers, json=body)
+    assert response.status_code == 201, response.text
+    result = response.json()
+    assert result["snapshot"]["workflow_kind"] == "procurement"
+    assert result["snapshot"]["brief"]["material_review_owner"] == changed["material_review_owner"]
+    assert result["snapshot"]["source_root"] == root
+    assert result["approval_id"]
+
+
+async def test_scoring_reuse_refreshes_legacy_notes_from_same_verified_sources_without_model(
+    prepared, db
+):
+    from ai_orchestrator.application.business_workflow import (
+        _model_brief,
+        payload_hash,
+        validate_artifact,
+    )
+    from ai_orchestrator.domain.business_workflow import WORKFLOWS
+    from ai_orchestrator.persistence.models import ModelUsage
+
+    text = "Missing documents were tracked in a spreadsheet and escalated."
+    ident = "b" * 64
+    spec = [{"key": "records", "max_points": 100}]
+    brief = {
+        **hiring_fixture(),
+        "position": "HR specialist",
+        "rubric_spec": spec,
+        "rubric_threshold": 70,
+    }
+    prior = {}
+    for stage in WORKFLOWS["mep_hiring"]:
+        if stage.key == "scoring":
+            break
+        if not stage.simulation_only:
+            prior[stage.key] = {}
+    prior["rubric"] = {"criteria": spec, "threshold": 70}
+    prior["cv_intake"] = {"cvs": [{"candidate_id": ident, "text": text}]}
+    old = {
+        "candidates": [
+            {
+                "candidate_id": ident,
+                "criteria": [
+                    {
+                        "key": "records",
+                        "level": "good",
+                        "evidence_quote": text,
+                        "reason": "CV records tracking and escalation.",
+                    }
+                ],
+                "strengths": ["Zero policy exceptions across every HR activity."],
+                "gaps": ["No evidence of escalation exists."],
+                "interview_questions": ["Giải thích quy trình đối chiếu hồ sơ."],
+            }
+        ]
+    }
+    validate_artifact("scoring", old, brief, prior)
+    old = copy.deepcopy(old)
+    source = await create_workflow(
+        prepared.session, prepared.organization_id, "mep_hiring", "live", brief
+    )
+    fresh = await create_workflow(
+        prepared.session,
+        prepared.organization_id,
+        "mep_hiring",
+        "live",
+        brief,
+        reuse_source=source,
+    )
+    tasks = list(
+        (
+            await prepared.session.scalars(
+                select(Task).where(Task.parent_task_id.in_([source, fresh]))
+            )
+        ).all()
+    )
+    source_score = next(
+        task
+        for task in tasks
+        if task.parent_task_id == source and task.input["stage_key"] == "scoring"
+    )
+    source_score_id = source_score.id
+    source_score.status = "completed"
+    source_score.output = copy.deepcopy(old)
+    source_score.input = {
+        **source_score.input,
+        "brief": _model_brief(brief),
+        "prior": copy.deepcopy(prior),
+    }
+    for task in tasks:
+        key = task.input["stage_key"]
+        if task.parent_task_id == fresh and key in prior:
+            task.status = "completed"
+            task.output = copy.deepcopy(prior[key])
+    await prepared.commit()
+
+    def forbid_model(stage, validator):
+        raise AssertionError("Validated scoring reuse must not generate a model request")
+
+    report = await BusinessWorkflowService(
+        db, prepared.organization_id, runtime_factory=forbid_model
+    ).run(fresh)
+    scoring = next(stage for stage in report["stages"] if stage["key"] == "scoring")
+    assert scoring["status"] == "completed", report
+    assert scoring["reused_from"] == source_score_id
+    updated = scoring["output"]["candidates"][0]
+    original = old["candidates"][0]
+    for key in (
+        "candidate_id",
+        "source_sha256",
+        "score",
+        "recommendation",
+        "interview_questions",
+    ):
+        assert updated[key] == original[key]
+    for refreshed, previous in zip(updated["criteria"], original["criteria"], strict=True):
+        assert {key: value for key, value in refreshed.items() if key != "reason"} == {
+            key: value for key, value in previous.items() if key != "reason"
+        }
+        assert refreshed["reason"] != previous["reason"]
+        assert text in refreshed["reason"]
+        assert "rubric" in refreshed["reason"]
+    assert updated["strengths"] != original["strengths"]
+    assert text in " ".join(updated["strengths"])
+    assert updated["gaps"] != original["gaps"]
+    assert "chưa được xác minh độc lập" in " ".join(updated["gaps"])
+    async with db.tenant_session(prepared.organization_id) as session:
+        persisted_old = await session.get(Task, source_score_id)
+        assert persisted_old.output == old
+        persisted_new = await session.get(Task, scoring["id"])
+        assert persisted_new.constraints["scoring_summary_policy"] == (
+            "source_composed_reasons_and_notes_v2"
+        )
+        audit = (
+            await session.scalars(
+                select(AuditLog).where(
+                    AuditLog.task_id == scoring["id"], AuditLog.action == "workflow.artifact.reused"
+                )
+            )
+        ).one()
+        assert (
+            audit.context["scoring_summary_policy"]
+            == persisted_new.constraints["scoring_summary_policy"]
+        )
+        assert audit.context["artifact_hash"] == payload_hash(scoring["output"])
+        assert not list(
+            (
+                await session.scalars(select(ModelUsage).where(ModelUsage.task_id == scoring["id"]))
+            ).all()
         )

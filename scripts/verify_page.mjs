@@ -475,6 +475,19 @@ function addEventListener(type, fn) {
 }
 async function fire(type, event) {
   for (const fn of listeners.get(type) || []) await fn(event);
+  /* A browser performs a link's default action *after* the listeners run. The
+     organisation's boxes are real `a[href="#/dept/..."]` links, so the page's
+     click handler deliberately ignores them and lets the browser navigate.
+     Without this emulation a click on an office box changed nothing here and the
+     harness reported "clicking an office does nothing" about a working page. */
+  if (type === "click" && event && event.target && event.target.closest) {
+    // `a[href]` rather than `a[href^="#"]`: the shim's selector engine treats an
+    // exact attribute test as a contract and refuses to guess at operators, so the
+    // fragment check is done on the value instead.
+    const link = event.target.closest("a[href]");
+    const href = link && link.getAttribute("href");
+    if (href && String(href).startsWith("#")) locationShim.hash = href;
+  }
 }
 
 const document_ = {
@@ -1204,7 +1217,7 @@ try {
   check("a lit box means a run in flight, nothing else", lit === liveApi,
     `lit=${lit} api=${liveApi}`);
   check("a stranded run is drawn differently from a live one",
-    /abox stuck/.test(tree) || depts.offices.every((o) => !o.stuck),
+    /abox[^"]*\bstuck\b/.test(tree) || depts.offices.every((o) => !o.stuck),
     "dashed border, not a moving light");
 
   const stats = $("deptStats").innerHTML;
@@ -1396,7 +1409,8 @@ try {
   const alreadyRetried = twice.status === 409 && said.includes("already active");
   const notFailed = twice.status === 409 && said.includes("only failed work is retried");
   const controlledStage = workflowStage && twice.status === 409 &&
-    said.includes("Retry requires a failed business workflow");
+    ["Retry requires a failed business workflow",
+      "Retry requires a failed workflow or completed procurement review"].includes(said);
   check("retrying failed work either makes a task or says precisely why not",
     created || alreadyRetried || notFailed || controlledStage,
     `${twice.status} ${said.slice(0, 76)}`);
@@ -1448,26 +1462,47 @@ sandbox.document.documentElement.classList.remove("sidebar-peek");
 $("sidebarToggle").onclick();
 check("sidebar expands again", $("sidebarToggle").getAttribute("aria-expanded") === "true");
 check("sidebar hover handlers are wired", /sidebar-peek/.test(html) && /mouseenter/.test(html) && /mouseleave/.test(html));
-/* The toggle lives at the bottom of the sidebar and stays there: the base rule pins
-   it with `position:absolute; bottom:…`, and neither the collapsed nor the peek rule
-   may move that vertical anchor — only the horizontal (`right`/`transform`) changes,
-   so the button never runs to another corner when the rail narrows. Asserted on the
-   served CSS because the shim has no layout engine (`getBoundingClientRect` is 0). */
+/* The toggle lives at the bottom of the sidebar and stays there.
+   **The mechanism changed, the contract did not.** It used to be pinned by
+   `position:absolute; bottom:…`; it is now the first child of `#sidebar .foot`, which
+   is the last flex item and is pushed down with `margin-top:auto`. Asserting
+   `position:absolute` therefore tested an implementation that was deliberately
+   replaced and failed a layout that a real browser renders correctly.
+   The shim has no layout engine (`getBoundingClientRect` is 0), so the pixel claim
+   is measured by the real-browser gate (`scripts/verify_ui_release.py`). Here we
+   assert the part the served CSS can prove: the toggle rides the bottom-pinned foot,
+   and no collapsed/peek rule touches its vertical placement (top/bottom/height) —
+   only horizontal changes are allowed, so it cannot run to another corner. */
 {
-  const base = html.match(/#sidebar\s+\.sidebar-toggle\s*\{([^}]*)\}/);
-  const collapsed = html.match(/\.sidebar-collapsed\s+#sidebar\s+\.sidebar-toggle\s*\{([^}]*)\}/);
-  const peek = html.match(/\.sidebar-collapsed\.sidebar-peek\s+#sidebar\s+\.sidebar-toggle\s*\{([^}]*)\}/);
-  check("sidebar toggle is pinned to the bottom of the sidebar",
-    !!base && /position\s*:\s*absolute/.test(base[1]) && /bottom\s*:/.test(base[1]),
-    base ? base[1].trim().slice(0, 120) : "no base toggle rule in the served CSS");
-  /* The vertical anchor must survive both states: collapsed and peek rules may re-place
-     the button horizontally but must not set `top`/`bottom`. A second `bottom:` with a
-     different value is the defect this kills — the button jumping between top and
-     bottom corners when the rail narrows. */
-  for (const [name, rule] of [["collapsed", collapsed], ["peek", peek]]) {
+  const styles = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)]
+    .map((m) => m[1]).join("\n");
+  // Several `#sidebar .foot` rules exist (width, alignment, bottom pin), so read
+  // every one: the pin may not be in whichever appears first.
+  const footRules = [...styles.matchAll(/#sidebar\s+\.foot\s*\{([^}]*)\}/g)]
+    .map((m) => m[1]);
+  const footMarkup = html.match(/<div class="foot">([\s\S]{0,1200}?)<\/div>/);
+  const inFoot = !!footMarkup && /id="sidebarToggle"/.test(footMarkup[1]);
+  const pushedDown = footRules.some((body) => /margin-top\s*:\s*auto/.test(body));
+  check("the sidebar toggle rides the sidebar's bottom foot",
+    inFoot && pushedDown,
+    `${inFoot ? "in .foot" : "not in .foot"}; ${pushedDown ? "foot is pinned with margin-top:auto" : footRules.map((b) => b.trim()).join(" | ").slice(0, 120) || "no #sidebar .foot rule"}`);
+  /* Scan every state rule that can reach the toggle or the foot it rides. A rule
+     may restyle the button horizontally (the collapsed rail is narrower); a
+     `top`, `bottom` or `height` there would move the anchor and is the defect. */
+  const stateRules = [...styles.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selector]) => /\.sidebar-(?:collapsed|peek)/.test(selector)
+      && /sidebar-toggle|#sidebar\s+\.foot/.test(selector));
+  for (const [name, cls] of [["collapsed", "sidebar-collapsed"], ["peek", "sidebar-peek"]]) {
+    // Strip `:not(...)` before classifying: `.sidebar-collapsed:not(.sidebar-peek)`
+    // is a collapsed rule, not a peek rule.
+    const relevant = stateRules.filter(
+      ([, selector]) => selector.replace(/:not\([^)]*\)/g, "").includes(cls));
+    const moves = relevant.filter(([, , body]) => /(^|[;\s])(top|bottom|height)\s*:/.test(body));
     check(`sidebar toggle keeps its vertical anchor when ${name}`,
-      !!rule && !/(^|[;\s])(top|bottom)\s*:/.test(rule[1]),
-      rule ? rule[1].trim().slice(0, 120) : `no ${name} toggle rule in the served CSS`);
+      moves.length === 0,
+      moves.length
+        ? moves.map(([, selector, body]) => `${selector.trim()}: ${body.trim()}`).join(" | ").slice(0, 160)
+        : `${relevant.length} ${name} rule(s), none move it vertically`);
   }
   check("sidebar toggle stays out of the mobile drawer",
     /\.shell-drawer\s+#sidebar\s+\.sidebar-toggle\s*\{[^}]*display\s*:\s*none/.test(html),
@@ -1517,8 +1552,49 @@ for (const destination of ["processes/catalogue", "processes/workflows", "proces
 }
 try {
   const profiles = await (await fetch(`${BASE}/api/v1/model-profiles`,{headers:{"x-organization-id":ORG}})).json();
-  check("effective primary profile names the requested Nemotron 3 Ultra model",
-    profiles.items.find(p=>p.name === "primary")?.providers[0]?.model === "nvidia/nemotron-3-ultra-550b-a55b:free");
+  /* Two different contracts, deliberately kept apart.
+
+     (1) The *builtin campaign* catalogue is DOTS -> NVIDIA. That belongs where it
+     applies — `default_profiles()` — and is asserted by
+     `tests/unit/test_catalogue_order.py` and
+     `tests/unit/test_profile_order_contract.py::TestBuiltinCampaignOrder`.
+
+     (2) This endpoint returns the *effective* catalogue: the builtin order with the
+     tenant's persisted `model_profiles` rows overlaid by name. A tenant may
+     legitimately persist NVIDIA -> DOTS (pinned as valid in
+     `test_catalogue_order.py::TestPersistedExplicitOrderWins`). Asserting the
+     literal DOTS -> NVIDIA sequence here therefore tests the fixture, not the
+     product, and re-stales the gate whenever routing moves.
+
+     The structural contract below is what must hold for every effective operator
+     order: at least two distinct candidates; a real (non-scripted) first choice; and,
+     when Nemotron is configured, it sits in the top pair next to a different real
+     candidate — never buried under other fallbacks, and never paired only with the
+     scripted fake. Either permutation of the operator pair passes; a candidate
+     inserted ahead of Nemotron, Nemotron duplicated, a duplicate-only profile, or a
+     scripted primary does not. Do not weaken this to "has two models": that loses the
+     adjacency the original check existed to protect. */
+  const NEMOTRON = "nvidia/nemotron-3-ultra-550b-a55b:free";
+  const effectiveOrderProblem = (models) => {
+    if (new Set(models).size < 2) return "needs at least two distinct candidates";
+    if (!models[0] || models[0] === "scripted-1") return "starts with the scripted fake, not an operator choice";
+    const at = models.indexOf(NEMOTRON);
+    if (at === -1) return ""; // A valid operator order that does not use Nemotron.
+    if (models.indexOf(NEMOTRON, at + 1) !== -1) return "Nemotron appears more than once";
+    if (at > 1) return "Nemotron is buried below other fallbacks";
+    const partner = at === 0 ? models[1] : models[0];
+    if (!partner || partner === NEMOTRON || partner === "scripted-1")
+      return "Nemotron is not paired with a different real candidate";
+    return "";
+  };
+  const primary = profiles.items.find(p => p.name === "primary");
+  const primaryModels = (primary?.providers || []).map(p => p.model);
+  const orderProblem = effectiveOrderProblem(primaryModels);
+  check("effective primary profile is a valid operator order with Nemotron in the top pair",
+    !orderProblem,
+    primaryModels.length
+      ? (orderProblem ? `${orderProblem}: ${primaryModels.join(" → ")}` : primaryModels.join(" → "))
+      : "no candidates");
   const definitions = await (await fetch(`${BASE}/api/v1/console/catalogue?kind=definitions`,{headers:{"x-organization-id":ORG}})).json();
   if(definitions.items.length){
     const definition=definitions.items[0]; sandbox.__hash="#/processes/definitions/"+definition.id;
@@ -1572,7 +1648,10 @@ try {
   const evidence = await (await fetch(`${BASE}/api/v1/workflows/${selected.id}`, {headers:{"x-organization-id":ORG}})).json();
   check("business workflow deep link shows the exact root", content.includes(selected.id));
   check("business workflow exposes every ordered stage and its task", evidence.stages.every(s => content.includes(s.id) && content.includes(s.title)));
-  check("business workflow states simulation and source references", /SIMULATION|MÔ PHỎNG/.test(content) && /ONX-/.test(content));
+  const modeOk = selected.mode === "live"
+    ? /Luồng thật|\bLive\b/i.test(content)
+    : /SIMULATION|MÔ PHỎNG/i.test(content);
+  check("business workflow states its mode and source references", modeOk && /ONX-/.test(content));
   check("business workflow exposes execution evidence and refresh controls", !!$("workflow-refresh") && /Recorded events|Sự kiện \/ audit/.test(content));
   if(evidence.status === "completed" && evidence.kind === "mep_hiring") check("completed hiring shows every CV and grounded score", evidence.stages.find(s=>s.key==="scoring").output.candidates.every(c=>content.includes(String(c.score)) && content.includes(c.candidate_id)));
 } catch(err) {check("business workflow detail did not throw",false,err.message);}

@@ -326,20 +326,14 @@ def _to_gateway_request(
         # Appending it again restarts the deliverable instead of continuing it.
         latest = ""
 
-    return ModelRequest(
-        profile=template.profile,
-        system_instructions=template.system_instructions,
+    # Translate conversation fields while retaining the same policy and durable
+    # admission objects for every PydanticAI turn. Reconstructing a request from
+    # selected fields silently dropped admission and disabled physical-call caps.
+    return dataclasses.replace(
+        template,
         prompt=latest,
         messages=history,
         tools=_wire_tools(parameters),
-        max_output_tokens=template.max_output_tokens,
-        temperature=template.temperature,
-        data_classification=template.data_classification,
-        organization_id=template.organization_id,
-        remaining_budget_usd=template.remaining_budget_usd,
-        trace_id=template.trace_id,
-        task_id=template.task_id,
-        agent_id=template.agent_id,
     )
 
 
@@ -385,15 +379,27 @@ def _to_ai_response(
 
     # The framework's token ceiling includes rejected completions too. The
     # ledger still records each attempt under its actual model separately.
+    # Sum only usage the accounting contract will stand behind: a verified
+    # verdict, or an explicit measured flag from a scripted/deterministic
+    # adapter. A quarantined or unknown report contributes nothing here — adding
+    # its best-effort guess would make an unaccounted call look measured.
     attempts = [*response.rejected_responses, response]
+    accounted = [r for r in attempts if r.verified_usage is not None or r.usage_is_measured]
+
+    def _audited_usage(r: ModelResponse) -> TokenUsage:
+        return r.verified_usage if r.verified_usage is not None else r.usage
+
     return ai_response(
         parts=parts,
         model_name=response.model_used or "unknown",
         usage=request_usage(
-            input_tokens=sum(r.usage.input_tokens for r in attempts),
-            output_tokens=sum(r.usage.output_tokens + r.usage.reasoning_tokens for r in attempts),
-            cache_read_tokens=sum(r.usage.cache_read_tokens for r in attempts),
-            cache_write_tokens=sum(r.usage.cache_write_tokens for r in attempts),
+            input_tokens=sum(_audited_usage(r).input_tokens for r in accounted),
+            output_tokens=sum(
+                _audited_usage(r).output_tokens + _audited_usage(r).reasoning_tokens
+                for r in accounted
+            ),
+            cache_read_tokens=sum(_audited_usage(r).cache_read_tokens for r in accounted),
+            cache_write_tokens=sum(_audited_usage(r).cache_write_tokens for r in accounted),
         ),
         finish_reason=response.finish_reason or "stop",
         provider_name=response.provider or None,
@@ -468,30 +474,35 @@ async def run_with_pydantic_ai(
         retries=OUTPUT_RETRIES,
     )
 
+    from ai_orchestrator.domain.output_contract import (
+        contract_repair_guidance,
+        contract_violations,
+    )
     from ai_orchestrator.domain.source_evidence import has_quote_contract, validate_source_quotes
 
-    if has_quote_contract(context.task.expected_output_schema) and not _may_end_on_handoff(context):
+    declared_schema = context.task.expected_output_schema
+    if declared_schema and not _may_end_on_handoff(context):
         from pydantic_ai import ModelRetry
 
         @ai_agent.output_validator
-        def validate_evidence(text: str) -> str:
-            # A reserved control envelope is not a deliverable and must not be judged
-            # as one. `_human_input_request` was already excused; `_human_approval_request`
-            # was not, so a quote-contract task that correctly stopped for human review
-            # had its envelope parsed as the deliverable, failed the quote check (there
-            # is no `findings` key in it), was retried twice and died as FAILED instead
-            # of pausing as NEEDS_APPROVAL -- the prompt told the model to send this
-            # envelope and the validator then refused it.
+        def validate_declared_output(text: str) -> str:
+            # Reserved human-control envelopes pause work rather than claiming a
+            # finished deliverable. Handoffs retain their separate receipt gate.
             if _human_input_request(text) or _human_approval_request(text):
                 return text
-            try:
-                validate_source_quotes(
-                    context.task.expected_output_schema,
-                    context.task.input,
-                    _declared_output(text, context.task.expected_output_schema) or {},
+            output = _declared_output(text, declared_schema) or {}
+            violations = contract_violations(output, declared_schema)
+            if violations:
+                raise ModelRetry(
+                    "Declared output contract: "
+                    + "; ".join(contract_repair_guidance(output, declared_schema))
+                    + ". Return the complete corrected artifact, not a description of the fields."
                 )
-            except ValueError as exc:
-                raise ModelRetry(str(exc)) from exc
+            if has_quote_contract(declared_schema):
+                try:
+                    validate_source_quotes(declared_schema, context.task.input, output)
+                except ValueError as exc:
+                    raise ModelRetry(str(exc)) from exc
             return text
 
     execution_id = ExecutionId(str(getattr(task, "execution_id", "") or ExecutionId.create()))
@@ -1100,6 +1111,8 @@ def _template_for(task: Any, context: AgentContext) -> ModelRequest:
         # indistinguishable from a model that decided not to act.
         max_output_tokens=_output_allowance(context),
         remaining_budget_usd=context.budget.max_cost_usd,
+        budget=getattr(context, "budget_state", None),
+        admission_ledger=getattr(context, "budget_admission", None),
         task_id=str(context.task.task_id),
         agent_id=str(context.actor.id),
     )
@@ -1526,6 +1539,12 @@ def _user_prompt(task: Any, context: AgentContext) -> str:
     coordinating = can_delegate and str(getattr(context.task, "task_type", "")) == "coordination"
 
     schema = getattr(context.task, "expected_output_schema", None)
+    if schema and schema.get("field_meaning"):
+        lines += [
+            "Field meanings and schema descriptions document the deliverable. "
+            "Write actual task-specific values from the supplied facts; do not copy "
+            "these descriptions as output values."
+        ]
     if coordinating:
         # **Name the tool, and name the colleagues.** Measured on a free real model:
         # told only "call the delegation tool", it completed the task itself and the

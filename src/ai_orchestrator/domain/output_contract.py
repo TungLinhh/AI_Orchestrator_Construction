@@ -173,6 +173,90 @@ def contract_violations(
         return ("output or its schema is not valid finite JSON",)
 
 
+def contract_repair_guidance(
+    output: dict[str, Any] | None, schema: dict[str, Any] | None
+) -> tuple[str, ...]:
+    """Explain schema corrections to a model without repeating its artifact values.
+
+    Audit diagnostics retain their terse form in ``contract_violations``. These
+    instructions expose only declared schema expectations, with bounded size and
+    no external reference retrieval.
+    """
+    violations = contract_violations(output, schema)
+    fallback = tuple(item[:300] for item in violations[:10])
+    if not violations or not schema or any(" violates " not in item for item in violations):
+        return fallback
+    normalized = dict(schema)
+    if "produces" in normalized and "required" not in normalized:
+        normalized["required"] = list(required_keys(normalized))
+    declared_names: set[str] = set()
+    pending = [normalized]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            properties = item.get("properties")
+            if isinstance(properties, dict):
+                declared_names.update(properties)
+            required = item.get("required")
+            if isinstance(required, list):
+                declared_names.update(k for k in required if isinstance(k, str))
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
+    def declared_value(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)[:256]
+
+    messages: list[str] = []
+    remaining = 3000
+    try:
+        validator = validator_for(normalized)(normalized, registry=Registry())
+        for error in validator.iter_errors(output or {}):
+            path = "output" + "".join(
+                f"[{part}]"
+                if isinstance(part, int)
+                else "." + (part if part in declared_names else "*")
+                for part in error.absolute_path
+            )
+            keyword = str(error.validator)
+            expectation = "must satisfy " + keyword
+            if (
+                keyword == "required"
+                and isinstance(error.instance, dict)
+                and isinstance(error.validator_value, list)
+            ):
+                missing = [key for key in error.validator_value if key not in error.instance]
+                expectation = "must include required keys " + declared_value(missing)
+            elif keyword in {
+                "const",
+                "enum",
+                "type",
+                "pattern",
+                "minLength",
+                "maxLength",
+                "minItems",
+                "maxItems",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "uniqueItems",
+                "additionalProperties",
+            }:
+                expectation += " = " + declared_value(error.validator_value)
+            message = (path[:128] + ": " + expectation)[:384]
+            if message in messages:
+                continue
+            message = message[:remaining]
+            messages.append(message)
+            remaining -= len(message)
+            if len(messages) >= 10 or remaining <= 0:
+                break
+    except Unresolvable, TypeError, ValueError, RecursionError:
+        return fallback
+    return tuple(messages) or fallback
+
+
 def describe_mismatch(output: dict[str, Any] | None, schema: dict[str, Any] | None) -> str:
     """A sentence a person can act on, naming what was required and what arrived.
 

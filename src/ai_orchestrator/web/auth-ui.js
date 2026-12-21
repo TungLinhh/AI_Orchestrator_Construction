@@ -116,7 +116,10 @@ window.UIAuth = (() => {
       if (ORG && ORG !== tenantId) {
         window.location.href = window.location.pathname + "?org=" + encodeURIComponent(tenantId) + window.location.hash;
       } else {
-        await route();
+        // Boot intentionally stops before protected initializers when signed out.
+        // Start a fresh boot with the verified session so owner/scenario pickers,
+        // source handlers, notifications and streaming all initialize exactly once.
+        window.location.reload();
       }
 
       toast(L("Signed in as {name}", "Đã đăng nhập với tư cách {name}", { name: member.display_name }), false);

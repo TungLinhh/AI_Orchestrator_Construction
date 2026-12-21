@@ -688,3 +688,27 @@ async def test_generic_maintenance_preserves_controller_owned_waits(tenant, mark
     )
     assert abandoned == [ordinary]
     assert (await tenant.session.execute(count_sql, params)).scalar_one() == 0
+
+
+async def test_execution_claim_spends_retry_attempt_not_sweeps(tenant: Tenant) -> None:
+    """Real transitions exhaust retries; repeated sweeps cannot mint attempts."""
+    from ai_orchestrator.domain.state_machines import Transition
+    from ai_orchestrator.persistence.repositories.task import TaskRepository
+
+    task_id = await _task(tenant, TaskStatus.QUEUED)
+    tasks = TaskRepository(tenant.session, tenant.organization_id)
+    for attempt in range(1, 4):
+        task = await tasks.transition(task_id, Transition.BEGIN_WORK)
+        assert task.attempt_count == attempt
+        await tasks.transition(task_id, Transition.FAIL, failure_category="internal_error")
+        await tenant.session.execute(
+            text("UPDATE tasks SET updated_at = :old WHERE id = :id"),
+            {"old": _ago(hours=1), "id": task_id},
+        )
+        report = await _sweep(tenant)
+        if attempt < 3:
+            assert task_id in report.requeued
+            assert (await _row(tenant, task_id))["attempt_count"] == attempt
+        else:
+            assert task_id not in report.requeued
+            assert (await _row(tenant, task_id))["status"] == "failed"

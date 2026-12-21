@@ -132,3 +132,52 @@ handler().then(()=>{
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_successful_login_reboots_protected_loaders_with_saved_identity():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required for console authentication checks")
+    harness = r"""
+const assert=require('node:assert/strict');
+const AUTH_OFF=false, ORG='org_01m4zffad8ejxeje1p8898d65a';
+const controls=new Map(), events=[];
+let submit;
+function element(id){
+ if(!controls.has(id)) controls.set(id,{value:'',hidden:false,disabled:false,
+  addEventListener(event,fn){if(id==='loginForm'&&event==='submit')submit=fn},
+  setAttribute(){},removeAttribute(){},focus(){},close(){},showModal(){},
+  querySelector(selector){return element(selector.slice(1))}});
+ return controls.get(id);
+}
+const document={getElementById:element};
+const UI={L:(en)=>en}, toast=()=>{};
+const window={location:{hash:'#/give',reload(){
+ assert.deepEqual(events,['token','member','org']);events.push('reload');
+}}};
+async function route(){throw Error('route alone leaves boot loaders uninitialized')}
+async function loginHuman(){return {access_token:'test-human-token',member:{organization_id:ORG,
+ display_name:'HR reviewer',email:'hr@example.test'}}}
+function setHumanToken(){events.push('token')}
+function saveMember(){events.push('member')}
+function setOrgVerified(){events.push('org')}
+"""
+    checks = r"""
+(async()=>{
+window.UIAuth.openLoginDialog();
+element('loginEmail').value='hr@example.test';element('loginPassword').value='test-only';
+submit({preventDefault(){}});
+await new Promise(resolve=>setImmediate(resolve));
+assert.deepEqual(events,['token','member','org','reload']);
+assert.equal(window.location.hash,'#/give');
+assert.equal(element('loginPassword').value,'');
+assert.equal(element('loginSubmit').disabled,false);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    result = subprocess.run(
+        [node, "-e", harness + (WEB / "auth-ui.js").read_text() + checks],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

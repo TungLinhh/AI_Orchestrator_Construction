@@ -154,30 +154,98 @@
           offset: offset(),
           agent_id: agentId,
         });
+      const s = d.summary || {},
+        money = (v) =>
+          v === null || v === undefined ? "—" : Number(v).toFixed(6),
+        tokenValue = (x) =>
+          x.input_tokens == null &&
+          x.output_tokens == null &&
+          x.reasoning_tokens == null
+            ? L("unknown", "chưa rõ")
+            : `${(x.input_tokens || 0) + (x.output_tokens || 0) + (x.reasoning_tokens || 0)}`,
+        verified = s.verified || {},
+        pending = s.pending || {},
+        overshoot = s.overshoot || {},
+        late = s.late_settlements || {},
+        invariant = s.invariant || {};
+      const summary = card(
+        L("Accounting completeness", "Mức đầy đủ của kế toán"),
+        fields([
+          [
+            L("Verified subtotal", "Tổng đã xác minh"),
+            `${verified.calls || 0} · ${(verified.input_tokens || 0) + (verified.output_tokens || 0) + (verified.reasoning_tokens || 0)} tokens · $${money(verified.cost_usd)}`,
+          ],
+          [
+            L("Unknown / quarantined", "Chưa rõ / cách ly"),
+            `${s.unknown_calls || 0} / ${s.quarantined_calls || 0}`,
+          ],
+          [
+            L("Held (pending)", "Đang giữ"),
+            `${pending.holds || 0} (${pending.retained || 0} retained, ${pending.retained_resolved || 0} resolved) · $${money(pending.cost_usd)}`,
+          ],
+          [
+            L("Overshoot", "Vượt khoản giữ"),
+            `${overshoot.calls || 0} · $${money(overshoot.cost_usd)} · ${overshoot.cost_only_calls || 0} cost-only`,
+          ],
+          [
+            L("Late settlements", "Quyết toán muộn"),
+            `${late.calls || 0} · $${money(late.cost_usd)}`,
+          ],
+          [
+            L("Counter invariant", "Bất biến bộ đếm"),
+            invariant.ok === false
+              ? L(
+                  `${invariant.counter_mismatch_budgets || 0} budget(s) disagree with open holds`,
+                  `${invariant.counter_mismatch_budgets || 0} ngân sách lệch với khoản giữ`,
+                )
+              : L("counters match open holds", "bộ đếm khớp khoản giữ"),
+          ],
+          [
+            L("Next action", "Hành động tiếp"),
+            s.completeness === "complete"
+              ? L(
+                  "No open accounting items.",
+                  "Không còn mục kế toán mở.",
+                )
+              : L(
+                  "Review unknown calls and held amounts; release a hold only after checking the provider bill.",
+                  "Xem các lệnh chưa rõ và khoản đang giữ; chỉ giải phóng sau khi đối chiếu hoá đơn nhà cung cấp.",
+                ),
+          ],
+        ]),
+      );
       body(
-        card(
-          L("Recorded model calls", "Lệnh gọi model đã ghi nhận"),
-          table(
-            [
-              L("Time", "Thời gian"),
-              "Model",
-              L("Task", "Công việc"),
-              L("Routing", "Định tuyến"),
-              L("Tokens / USD", "Token / USD"),
-            ],
-            d.items.map((x) => [
-              esc(x.created_at),
-              esc(`${x.provider}/${x.model_used}`),
-              x.task_id
-                ? link("#/give/" + x.task_id + "/steps", x.task_id)
-                : "—",
-              badge(x.routing_reason || x.status),
-              esc(
-                `${x.input_tokens + x.output_tokens + x.reasoning_tokens} / ${x.cost_usd}`,
-              ),
-            ]),
-          ) + pager(d, "#/operations/usage" + (agentId ? "/" + agentId : "")),
-        ),
+        summary +
+          card(
+            L("Recorded model calls", "Lệnh gọi model đã ghi nhận"),
+            table(
+              [
+                L("Time", "Thời gian"),
+                "Model",
+                L("Task", "Công việc"),
+                L("Routing", "Định tuyến"),
+                L("Accounting", "Kế toán"),
+                L("Tokens / USD", "Token / USD"),
+              ],
+              d.items.map((x) => [
+                esc(x.created_at),
+                esc(`${x.provider}/${x.model_used}`),
+                x.task_id
+                  ? link("#/give/" + x.task_id + "/steps", x.task_id)
+                  : "—",
+                badge(x.routing_reason || x.status),
+                badge(x.accounting_status || "unknown"),
+                esc(
+                  `${tokenValue(x)} / ${
+                    x.cost_usd === null || x.cost_usd === undefined
+                      ? L("unknown", "chưa rõ")
+                      : `${x.cost_usd} (${x.cost_basis || "estimated"})`
+                  }`,
+                ),
+              ]),
+            ) +
+            pager(d, "#/operations/usage" + (agentId ? "/" + agentId : "")),
+          ),
         guard,
       );
       return;
@@ -282,8 +350,14 @@
           "Công việc chờ duyệt",
         ),
         blocked_tasks: L("Blocked tasks", "Công việc bị chặn"),
-        total_cost_usd: L("Total cost (USD)", "Tổng chi phí (USD)"),
-        total_tokens: L("Total tokens", "Tổng token"),
+        total_cost_usd: L("Verified cost (USD)", "Chi phí đã xác minh (USD)"),
+        total_tokens: L("Verified tokens", "Token đã xác minh"),
+        unverified_model_calls: L(
+          "Calls without verified usage",
+          "Lệnh gọi chưa xác minh usage",
+        ),
+        open_budget_holds: L("Open budget holds", "Khoản ngân sách đang giữ"),
+        held_cost_usd: L("Held cost (USD)", "Chi phí đang giữ (USD)"),
       };
       body(
         card(

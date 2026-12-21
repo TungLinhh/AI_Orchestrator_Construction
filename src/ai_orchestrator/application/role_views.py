@@ -452,6 +452,7 @@ _INBOX = """
 SELECT a.id, a.action_type, a.status, a.created_at, a.decided_at, a.expires_at,
        a.effect_class, a.risk_level, a.task_id, a.requested_by,
        a.requested_by_type, a.assigned_approver_id,
+       COALESCE((a.action_payload->>'review_only')::boolean, false) AS review_only,
        t.title AS task_title
 FROM approvals a
 LEFT JOIN tasks t ON t.id = a.task_id AND t.organization_id = a.organization_id
@@ -491,6 +492,9 @@ class PendingApproval:
     #: What this request is about, when the task row is still there. Two rows for
     #: the same action on different tasks are two questions, not one asked twice.
     task_title: str | None = None
+    #: A review-only decision finalizes the exact draft. The queue uses this to
+    #: label the destructive action "request changes" instead of "reject".
+    review_only: bool = False
 
     def waiting_for(self, now: dt.datetime) -> dt.timedelta:
         return max(now - self.created_at, dt.timedelta(0))
@@ -518,6 +522,7 @@ class PendingApproval:
             # about a deadline, not about a status someone forgot to update.
             "actionable": not self.expired(now),
             "expired": self.expired(now),
+            "review_only": self.review_only,
         }
 
 
@@ -559,6 +564,7 @@ async def hitl_inbox(
             decided_at=r["decided_at"],
             expires_at=r["expires_at"],
             task_title=r["task_title"],
+            review_only=bool(r["review_only"]),
         )
         for r in rows
     ]

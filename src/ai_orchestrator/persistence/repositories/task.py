@@ -594,6 +594,10 @@ class TaskRepository:
         target = next_task_status(current, event)
 
         values: dict[str, object] = {"status": target.value, "updated_at": utcnow()}
+        if target is TaskStatus.RUNNING and current is not TaskStatus.RUNNING:
+            # Charge an execution attempt at its atomic claim, never at a reaper
+            # sweep. SQL arithmetic preserves the count under concurrent claims.
+            values["attempt_count"] = Task.attempt_count + 1
         if target is TaskStatus.RUNNING and task.started_at is None:
             values["started_at"] = utcnow()
         if target in TERMINAL_TASK_STATUSES:

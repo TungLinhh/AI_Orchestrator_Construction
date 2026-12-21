@@ -1,10 +1,11 @@
 """Worker-E (chain-B fallback): DOTS-first failover, 403 routing, no blind retry.
 
 Offline only (`httpx.MockTransport`). No network traffic, no model calls,
-no credentials. Covers the chain-5 shape: DOTS answers HTTP 200 with
-`reasoning_tokens (1006) > completion_tokens (949)`, which the strict parser
-must keep rejecting, and the gateway must then fail over instead of hanging
-or blindly re-posting the identical request.
+no credentials. Under the accounting contract (Option B), the chain-5 shape —
+DOTS answers HTTP 200 with `reasoning_tokens (1006) > completion_tokens (949)` —
+no longer discards the artifact: the answer is kept and its usage is
+quarantined. What the gateway still refuses to do is *blindly re-post* the same
+request; the quarantine is recorded, not retried.
 """
 
 from __future__ import annotations
@@ -16,7 +17,8 @@ import httpx
 import pytest
 from tenacity import wait_none
 
-from ai_orchestrator.domain.errors import ModelUnavailable, ValidationError
+from ai_orchestrator.domain.accounting import AccountingStatus
+from ai_orchestrator.domain.errors import ValidationError
 from ai_orchestrator.models.gateway import (
     ModelCandidate,
     ModelGateway,
@@ -85,15 +87,22 @@ def _gateway(provider: OpenAICompatibleProvider, models: tuple[str, ...]) -> Mod
     )
 
 
-def test_strict_parser_still_rejects_chain5_numbers() -> None:
-    """The strict invariant is untouched: reasoning > completion is refused, never clamped."""
+def test_parser_quarantines_chain5_numbers_without_losing_the_answer() -> None:
+    """reasoning > completion is held, never clamped, and never costs us the artifact."""
     candidate = ModelCandidate(provider="openrouter", model=DOTS)
-    with pytest.raises(ModelUnavailable, match="inconsistent completion/reasoning"):
-        _parse_openai_response(_dots_anomalous_body(), candidate, 1)
+    response = _parse_openai_response(_dots_anomalous_body(), candidate, 1)
+    assert response.text == "dots answer"
+    assert response.accounting_status is AccountingStatus.QUARANTINED
+    assert response.verified_usage is None
+    assert response.raw_usage["completion_tokens_details"]["reasoning_tokens"] == 1006
 
 
-async def test_dots_anomalous_usage_fails_over_without_hanging() -> None:
-    """DOTS parser-reject -> next candidate serves; failover takes milliseconds offline."""
+async def test_dots_quarantined_usage_is_accepted_without_blind_repost() -> None:
+    """DOTS parser-quarantine -> answer kept, no re-post of the identical request.
+
+    The gateway must not burn the fallback chain (or the budget) re-asking a
+    provider that already answered. One physical submission, answer accepted.
+    """
     calls: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -110,9 +119,9 @@ async def test_dots_anomalous_usage_fails_over_without_hanging() -> None:
         elapsed = time.monotonic() - started
     finally:
         await gateway.aclose()
-    assert response.model_used == NEMOTRON
-    assert response.decision is not None and response.decision.routing_reason == "fallback"
-    assert calls == [DOTS, NEMOTRON]
+    assert response.model_used == DOTS
+    assert response.accounting_status is AccountingStatus.QUARANTINED
+    assert calls == [DOTS]
     assert elapsed < 5.0
 
 
@@ -143,8 +152,8 @@ async def test_403_entitlement_fails_fast_and_routing_continues(monkeypatch) -> 
     assert calls == ["inkling-small:free", "other-model:free"]
 
 
-async def test_parser_rejection_is_not_retried_before_failover(monkeypatch) -> None:
-    """A locally refused body must not be re-posted: one DOTS POST, then the fallback."""
+async def test_quarantined_answer_is_not_reposted_before_acceptance(monkeypatch) -> None:
+    """A quarantined-but-valid answer is one POST; failover is not spent on bookkeeping."""
 
     calls: list[str] = []
 
@@ -162,9 +171,9 @@ async def test_parser_rejection_is_not_retried_before_failover(monkeypatch) -> N
         response = await gateway.complete(ModelRequest(profile="primary", prompt="hi"))
     finally:
         await gateway.aclose()
-    assert response.model_used == "other-model:free"
-    assert calls.count(DOTS) == 1
-    assert calls == [DOTS, "other-model:free"]
+    assert response.model_used == DOTS
+    assert response.accounting_status is AccountingStatus.QUARANTINED
+    assert calls == [DOTS]
 
 
 async def test_transient_503_is_still_retried_then_fails_over(monkeypatch) -> None:

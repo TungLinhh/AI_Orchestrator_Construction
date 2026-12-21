@@ -1,5 +1,6 @@
 """Ordered business work. Sources and proposed implementation stages stay distinct."""
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -17,34 +18,41 @@ class WorkflowStage:
 
 
 HIRING = (
-    WorkflowStage("brief", "Boss giao nhu cầu tuyển MEP", "Executive Agent", "input"),
+    WorkflowStage("brief", "Boss giao nhu cầu tuyển dụng", "Executive Agent", "input"),
     WorkflowStage(
         "headcount_review", "Boss duyệt định biên và ngân sách", "Executive Agent", "gate"
     ),
     WorkflowStage(
         "jd",
-        "Soạn JD kỹ sư MEP sáu phần",
+        "Soạn JD theo vị trí tuyển dụng",
         "HR Agent",
         "model",
         ("sections", "requirements", "kpis"),
         (
             "Viết sáu phần JD: Mục đích vị trí, Trách nhiệm chính, KPI, Thẩm quyền "
             "(DOA), Quan hệ công việc, Yêu cầu năng lực. Không tự đặt lương ngoài b"
-            "rief."
+            "rief. Intake chưa có ma trận DOA được xác nhận. Trường Thẩm quyền "
+            "(DOA) phải trả đúng const trong schema: đó là chính sách hệ thống khi "
+            "thiếu nguồn thẩm quyền, không phải nhận định của model. Không suy ra "
+            "quyền duyệt từ chức danh, brief tự do hay từ việc boss đã duyệt nhu cầu "
+            "tuyển dụng. Vị trí chỉ lập đề xuất để người có thẩm quyền duyệt. Intake "
+            "cũng chưa có KPI hiệu suất công việc được xác nhận: phần KPI và kpis "
+            "phải giữ đúng const trong schema để nêu khoảng trống nguồn. Không biến "
+            "trọng số hoặc ngưỡng sàng lọc ứng viên thành KPI công việc."
         ),
     ),
     WorkflowStage("jd_review", "Duyệt JD", "HR Agent", "gate"),
     WorkflowStage(
         "rubric",
-        "Soạn rubric MEP có căn cứ",
+        "Soạn rubric vị trí có căn cứ",
         "HR Agent",
         "model",
         ("criteria", "threshold", "missing_evidence_rule"),
         (
-            "Sáu tiêu chí đúng rubric_spec trong brief; giữ key và max_points. Thêm"
+            "Đủ các tiêu chí đúng rubric_spec trong brief; giữ key và max_points. Thêm"
             " mô tả mức Tốt/TB/Kém và căn cứ yêu cầu cho mỗi tiêu chí. Thiếu chứng "
-            "cứ = chưa xác minh, 0 điểm. Ngưỡng 70/100 là đề xuất cho đợt thử, khôn"
-            "g phải SOP."
+            "cứ = chưa xác minh, 0 điểm. Giữ rubric_threshold trong brief (mặc định "
+            "70 cho hồ sơ cũ); đây là quy tắc đợt tuyển cần người duyệt, không tự coi là SOP."
         ),
     ),
     WorkflowStage("rubric_review", "Duyệt rubric", "HR Agent", "gate"),
@@ -139,8 +147,10 @@ PROCUREMENT = (
         "model",
         ("rfq", "supplier_ids", "quote_register"),
         (
-            "RFQ đủ mỗi vật tư, ít nhất ba supplier_ids từ fixture; quote_register "
-            "dẫn đúng báo giá. Chỉ chuẩn bị RFQ, không tuyên bố gửi NCC thật."
+            "RFQ đủ mỗi vật tư; supplier_ids liệt kê đúng mỗi NCC nguồn một lần, "
+            "ít nhất ba NCC. quote_register chứa mọi cặp supplier_id/material_id "
+            "đúng một lần, giữ nguyên số lượng và đơn giá báo giá nguồn. "
+            "Chỉ chuẩn bị RFQ, không tuyên bố gửi NCC thật."
         ),
     ),
     WorkflowStage(
@@ -177,10 +187,14 @@ PROCUREMENT = (
         "model",
         ("comparison", "recommended_awards", "reasons"),
         (
-            "Mỗi material_id có một recommended_awards chứa supplier_id, unit_price"
-            ", quantity. Chỉ NCC không red và cặp vật tư quality accepted; dùng đún"
-            "g giá/số lượng fixture. Bao phủ hết BOQ, lý do từng lựa chọn có tổng c"
-            "hi phí, bảo hành, giao hàng."
+            "comparison bao phủ mọi cặp supplier_id/material_id đúng một lần, "
+            "kể cả NCC bị loại. total_price bằng quantity nhân unit_price báo giá "
+            "nguồn; delivery_days và warranty_months giữ đúng nguồn. eligible chỉ "
+            "true khi qualification green/yellow và quality accepted. Mỗi "
+            "material_id có một recommended_awards chứa supplier_id, unit_price, "
+            "quantity. Chỉ trao NCC đủ điều kiện; giữ đúng giá và số lượng nguồn. "
+            "Chọn theo yêu cầu boss_brief, giải thích từng lựa chọn và giới hạn "
+            "chi phí nguồn chưa bao gồm."
         ),
     ),
     WorkflowStage(
@@ -188,10 +202,18 @@ PROCUREMENT = (
         "Chuẩn bị đàm phán và điều kiện thương mại",
         "Procurement Agent",
         "model",
-        ("negotiation_record", "commercial_conditions", "risks"),
+        ("material_options", "proposed_actions", "unresolved_terms", "risks"),
         (
-            "Bản thử chỉ lập phương án đàm phán; không bịa NCC đã đồng ý giảm giá. "
-            "Giá PO giữ đúng báo giá trừ khi có chứng cứ fixture mới."
+            "Dùng negotiation_facts có nguồn đã kiểm chứng. material_options mỗi "
+            "vật tư một dòng: selected_supplier_id là NCC được chọn, "
+            "eligible_supplier_ids là TẤT CẢ NCC hợp lệ, không phải chỉ NCC trúng. "
+            "Giữ đúng quantity, quoted_unit_price, delivery_days, warranty_months. "
+            "proposed_actions chỉ chọn topic trong schema, status proposed_not_agreed; "
+            "không tuyên bố NCC đã đồng ý. unresolved_terms luôn gồm vat, freight, "
+            "payment_terms, incoterms vì chưa có nguồn. risks dùng mã có nguồn; "
+            "single_eligible_supplier chỉ đúng khi duy nhất một NCC đủ điều kiện. "
+            "Giá PO giữ đúng báo giá. Không có trường văn xuôi khẳng định độc quyền "
+            "hoặc điều khoản thương mại chưa được chứng minh."
         ),
     ),
     WorkflowStage("award_review", "Cấp DOA duyệt đề xuất lựa chọn", "Executive Agent", "gate"),
@@ -213,9 +235,15 @@ RUBRIC_SPEC = (
 LEVEL_FACTORS = {"good": 1.0, "average": 0.6, "poor": 0.2, "missing": 0.0}
 
 
-def score_cv(criteria: list[dict[str, Any]], text: str) -> float:
+def score_cv(
+    criteria: list[dict[str, Any]], text: str, rubric_spec: list[dict[str, Any]] | None = None
+) -> float:
     """Recompute points only after exact source evidence and coverage are verified."""
-    expected = dict(RUBRIC_SPEC)
+    expected = (
+        {row["key"]: row["max_points"] for row in rubric_spec}
+        if rubric_spec is not None
+        else dict(RUBRIC_SPEC)
+    )
     if len(criteria) != len(expected) or {c.get("key") for c in criteria} != set(expected):
         raise ValueError("Scoring must cover each rubric criterion exactly once")
     total = 0.0
@@ -281,31 +309,283 @@ def score_cv(criteria: list[dict[str, Any]], text: str) -> float:
     return round(total, 2)
 
 
-def validate_match(
+def compose_cv_assessment_reasons(
+    criteria: list[dict[str, Any]], text: str, rubric_spec: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Bind explanations to reviewed rubric text and verified CV quotations.
+
+    The model owns levels and evidence selection, not a second paraphrase of
+    source facts. Work on copies and preserve caller-owned derived fields.
+    """
+    checked = [dict(row) for row in criteria]
+    rubric = {row["key"]: row for row in rubric_spec}
+    for row in checked:
+        if row.get("key") not in rubric or row.get("level") not in LEVEL_FACTORS:
+            raise ValueError("Each criterion needs a reviewed key and a known level")
+        if not isinstance(row.get("evidence_quote"), str):
+            raise ValueError("Each criterion needs a string source quotation")
+        # The existing scorer verifies coverage, level and exact source evidence.
+        # This internal marker is replaced before any artifact is returned.
+        row["reason"] = "Giải thích từ rubric đã duyệt và trích dẫn nguồn."
+    score_cv(checked, text, rubric_spec)
+    levels = {"good": "tốt", "average": "trung bình", "poor": "kém", "missing": "thiếu chứng cứ"}
+    composed = []
+    for original, checked_row in zip(criteria, checked, strict=True):
+        row = dict(original)
+        row["evidence_quote"] = checked_row["evidence_quote"]
+        definition = rubric[row["key"]]
+        label = definition.get("description") or row["key"]
+        level = row["level"]
+        reason = f"AI gán mức {levels[level]} cho tiêu chí «{label}». "
+        if definition.get(level):
+            reason += f"Chuẩn rubric đã duyệt cho mức này: «{definition[level]}». "
+        if level == "missing":
+            reason += (
+                "Đánh giá này chưa gắn được trích dẫn đủ cho tiêu chí; cần kiểm tra nguồn "
+                "hoặc bổ sung chứng cứ, không kết luận ứng viên không có năng lực. "
+            )
+        else:
+            reason += f"Căn cứ nguyên văn trong CV: «{row['evidence_quote']}». "
+        row["reason"] = (
+            reason + "Đây là giải thích do hệ thống dựng từ rubric và CV tự khai, "
+            "chưa phải xác minh độc lập hay nguyên văn lý do của model."
+        )
+        composed.append(row)
+    return composed
+
+
+def cv_assessment_summaries(
+    criteria: list[dict[str, Any]], text: str, rubric_spec: list[dict[str, Any]]
+) -> tuple[list[str], list[str]]:
+    """Summarize verified source quotations, never infer new personnel facts.
+
+    Reuse the scoring evidence checks on private row copies before composing
+    prose. The model's assessment remains independently reviewable; its level
+    does not establish an independently verified fact about the candidate.
+    """
+    checked = [dict(row) for row in criteria]
+    score_cv(checked, text, rubric_spec)
+    labels = {row["key"]: row.get("description") or row["key"] for row in rubric_spec}
+    levels = {"good": "tốt", "average": "trung bình", "poor": "kém", "missing": "thiếu chứng cứ"}
+    strengths = []
+    gaps = [
+        "Thông tin trong CV do ứng viên tự khai, chưa được xác minh độc lập. "
+        "Cần người duyệt đối chiếu chứng cứ và trao đổi với ứng viên trước khi quyết định."
+    ]
+    for row in checked:
+        label = labels[row["key"]]
+        level = row["level"]
+        if level in {"good", "average"}:
+            strengths.append(
+                f"CV tự khai, tiêu chí «{label}» được đánh giá {levels[level]}. "
+                f"Trích nguyên văn: «{row['evidence_quote']}»"
+            )
+        if level == "missing":
+            gaps.append(
+                f"Tiêu chí «{label}» đang được ghi nhận thiếu chứng cứ trong đánh giá này. "
+                "Cần người duyệt kiểm tra nguồn hoặc yêu cầu bổ sung, không kết luận ứng viên "
+                "không có năng lực."
+            )
+        elif level in {"average", "poor"}:
+            gaps.append(
+                f"Tiêu chí «{label}» được đánh giá {levels[level]}; cần đối chiếu trích dẫn "
+                "và xác minh mức đáp ứng trong phỏng vấn."
+            )
+    if not strengths:
+        strengths.append(
+            "Chưa có tiêu chí được đánh giá ở mức trung bình hoặc tốt trong đánh giá này. "
+            "Đây không phải kết luận ứng viên không có năng lực."
+        )
+    return strengths, gaps
+
+
+def match_report(
     po: list[dict[str, Any]], grn: list[dict[str, Any]], invoice: list[dict[str, Any]]
-) -> float:
-    """Match every line, supplier, quantity and price; no partial completion."""
+) -> dict[str, Any]:
+    """Structured three-way comparison a person can review and correct.
+
+    A business discrepancy is **returned**, not raised, because it is a reviewable
+    state: the invoice can be corrected and the workflow resumed in place. Only
+    malformed input (a line with no `material_id`, or a duplicate line) is a hard
+    error -- that is not a business state and no human answer can fix it.
+
+    The result is pure data; the engine decides whether it is terminal.
+    """
 
     def keyed(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        found = {r["material_id"]: r for r in rows}
-        if len(found) != len(rows) or not found:
+        found: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            material = row.get("material_id")
+            if not isinstance(material, str) or not material.strip():
+                raise ValueError("Every material line needs a material_id")
+            if material in found:
+                raise ValueError("Duplicate or empty material lines")
+            found[material] = row
+        if not found:
             raise ValueError("Duplicate or empty material lines")
         return found
 
     a, b, c = keyed(po), keyed(grn), keyed(invoice)
+    for label, rows in (("PO", a), ("GRN", b), ("invoice", c)):
+        for row in rows.values():
+            supplier = row.get("supplier_id")
+            if not isinstance(supplier, str) or not supplier.strip():
+                raise ValueError("Every material line needs a supplier_id")
+            for field in ("quantity",) if label == "GRN" else ("quantity", "unit_price"):
+                value = row.get(field)
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                ):
+                    raise ValueError("Invalid numeric " + field + " in " + label)
+                if value < 0 or (label == "PO" and field == "quantity" and value == 0):
+                    raise ValueError("Invalid PO amount or delivery amount")
+    if (b.keys() | c.keys()) - a.keys():
+        raise ValueError("Unknown material_id outside approved PO")
+    coverage = {"po": sorted(a), "grn": sorted(b), "invoice": sorted(c)}
+    discrepancies: list[dict[str, Any]] = []
     if a.keys() != b.keys() or a.keys() != c.keys():
-        raise ValueError("PO/GRN/invoice material coverage differs")
+        for material in sorted(a.keys() | b.keys() | c.keys()):
+            absent = [
+                label
+                for label, rows in (("PO", a), ("GRN", b), ("invoice", c))
+                if material not in rows
+            ]
+            if absent:
+                discrepancies.append(
+                    {
+                        "material_id": material,
+                        "field": "coverage",
+                        "document": next(
+                            (
+                                doc
+                                for label, doc in (
+                                    ("PO", "po"),
+                                    ("GRN", "grn"),
+                                    ("invoice", "invoice"),
+                                )
+                                if label in absent
+                            ),
+                            "invoice",
+                        ),
+                        "expected": "present in PO, GRN and invoice",
+                        "actual": "missing from " + ", ".join(absent),
+                        "message": material + " is missing from " + ", ".join(absent),
+                    }
+                )
+        return {
+            "matched": False,
+            "reason": "PO/GRN/invoice material coverage differs",
+            "discrepancies": discrepancies,
+            "coverage": coverage,
+            "line_count": len(a),
+            "total_vnd": None,
+        }
     total = 0.0
-    for key, line in a.items():
-        for other in (b[key], c[key]):
-            if line["supplier_id"] != other["supplier_id"] or line["quantity"] != other["quantity"]:
-                raise ValueError("Supplier/quantity mismatch in 3-way match")
-        if line["unit_price"] != c[key]["unit_price"]:
-            raise ValueError("Invoice price differs from approved PO")
-        if line["quantity"] <= 0 or line["unit_price"] < 0:
-            raise ValueError("Invalid PO amount")
-        total += line["quantity"] * line["unit_price"]
-    return round(total, 2)
+    for material, line in a.items():
+        quantities = [
+            line.get("quantity"),
+            b[material].get("quantity"),
+            c[material].get("quantity"),
+        ]
+        suppliers = [
+            line.get("supplier_id"),
+            b[material].get("supplier_id"),
+            c[material].get("supplier_id"),
+        ]
+        if len(set(suppliers)) != 1:
+            discrepancies.append(
+                {
+                    "material_id": material,
+                    "field": "supplier_id",
+                    "document": "invoice",
+                    "expected": line.get("supplier_id"),
+                    "actual": c[material].get("supplier_id"),
+                    "grn": b[material].get("supplier_id"),
+                    "message": "Supplier/quantity mismatch in 3-way match",
+                }
+            )
+        if len(set(quantities)) != 1:
+            discrepancies.append(
+                {
+                    "material_id": material,
+                    "field": "quantity",
+                    "document": "invoice",
+                    "expected": line.get("quantity"),
+                    "actual": c[material].get("quantity"),
+                    "grn": b[material].get("quantity"),
+                    "message": "Supplier/quantity mismatch in 3-way match",
+                }
+            )
+        unit_prices = [line.get("unit_price"), c[material].get("unit_price")]
+        if len(set(unit_prices)) != 1:
+            discrepancies.append(
+                {
+                    "material_id": material,
+                    "field": "unit_price",
+                    "document": "invoice",
+                    "expected": line.get("unit_price"),
+                    "actual": c[material].get("unit_price"),
+                    "message": "Invoice price differs from approved PO",
+                }
+            )
+        if isinstance(quantities[0], (int, float)) and quantities[0] <= 0:
+            discrepancies.append(
+                {
+                    "material_id": material,
+                    "field": "amount",
+                    "document": "po",
+                    "expected": "positive quantity",
+                    "actual": quantities[0],
+                    "message": "Invalid PO amount",
+                }
+            )
+        if isinstance(unit_prices[0], (int, float)) and unit_prices[0] < 0:
+            discrepancies.append(
+                {
+                    "material_id": material,
+                    "field": "amount",
+                    "document": "po",
+                    "expected": "non-negative unit price",
+                    "actual": unit_prices[0],
+                    "message": "Invalid PO amount",
+                }
+            )
+        if not discrepancies:
+            total += line["quantity"] * line["unit_price"]
+    if discrepancies:
+        return {
+            "matched": False,
+            "reason": discrepancies[0]["message"],
+            "discrepancies": discrepancies,
+            "coverage": coverage,
+            "line_count": len(a),
+            "total_vnd": None,
+        }
+    return {
+        "matched": True,
+        "reason": None,
+        "discrepancies": [],
+        "coverage": coverage,
+        "line_count": len(a),
+        "total_vnd": round(total, 2),
+    }
+
+
+def validate_match(
+    po: list[dict[str, Any]], grn: list[dict[str, Any]], invoice: list[dict[str, Any]]
+) -> float:
+    """Match every line, supplier, quantity and price; raise on any discrepancy.
+
+    Kept for callers that want the old fail-fast contract; the workflow engine uses
+    `match_report` so a discrepancy can pause for human correction instead of
+    ending the run.
+    """
+    result = match_report(po, grn, invoice)
+    if not result["matched"]:
+        raise ValueError(result["reason"])
+    return float(result["total_vnd"])
 
 
 def passing_interview_candidates(record: dict[str, Any], cvs: list[dict[str, Any]]) -> set[str]:

@@ -54,7 +54,15 @@ class ReferenceRuntime:
 
     async def execute(self, task, context, *, record_usage=None, **kwargs):
         if record_usage:
-            await record_usage(ModelResponse(provider="unit-fake", model_used="reference-playback"))
+            await record_usage(
+                ModelResponse(
+                    provider="unit-fake",
+                    model_used="reference-playback",
+                    # Playback performs no provider call; its zero usage is known
+                    # by construction, not inferred from a missing verdict.
+                    usage_is_measured=True,
+                )
+            )
         return AgentResult(
             task_id=task.task_id,
             execution_id=task.execution_id,
@@ -298,6 +306,11 @@ async def run_cases(
     real = [
         u for u in usage if u.provider not in {"fake", "unit-fake", "scripted", "deterministic"}
     ]
+    # Report a verified subtotal, not a number that silently treats an unknown
+    # call as a free one. A call without a verified verdict contributes to the
+    # unaccounted count, never to the token/cost total.
+    accounted = [u for u in usage if u.accounting_status == "verified"]
+    unaccounted = [u for u in usage if u.accounting_status != "verified"]
     durations = sorted(r["duration_s"] for r in results)
     return {
         "synthetic": True,
@@ -314,8 +327,13 @@ async def run_cases(
                 "request rejected" in (r["last_error"] or "") for r in results
             ),
             "fallback_calls": sum(u.routing_reason == "fallback" for u in real),
-            "tokens": sum(u.input_tokens + u.output_tokens + u.reasoning_tokens for u in usage),
-            "cost_usd": str(sum(u.cost_usd for u in usage)),
+            "tokens": sum(
+                (u.input_tokens or 0) + (u.output_tokens or 0) + (u.reasoning_tokens or 0)
+                for u in accounted
+            ),
+            "cost_usd": str(sum((u.cost_usd or 0) for u in accounted)),
+            "unaccounted_calls": len(unaccounted),
+            "accounting_complete": not unaccounted,
             "models": sorted({u.model_used for u in real}),
             "p50_task_s": durations[math.ceil(len(durations) * 0.50) - 1],
             "p95_task_s": durations[math.ceil(len(durations) * 0.95) - 1],

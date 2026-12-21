@@ -272,6 +272,120 @@ async def governance_summary(ctx: ApiContext = Depends(get_context)) -> dict[str
             {"org": ctx.organization_id},
         )
     ).scalar_one()
+    # Accounting completeness is a different axis from artifact quality. The
+    # totals above are the verified subtotal; these counts say what is missing
+    # from it and what money is still held pending a resolution.
+    unverified_calls: int = (
+        await ctx.session.execute(
+            sql(
+                "SELECT count(*) FROM model_usage WHERE organization_id = :org "
+                "AND COALESCE(accounting_status, 'unknown') <> 'verified'"
+            ),
+            {"org": ctx.organization_id},
+        )
+    ).scalar_one()
+    open_hold_row = (
+        await ctx.session.execute(
+            sql(
+                "SELECT count(*) AS holds, COALESCE(sum(l.cost_usd), 0) AS cost_usd "
+                "FROM budget_ledger l "
+                "WHERE l.organization_id = :org AND l.entry_type = 'reserve' "
+                "  AND l.submission_id IS NOT NULL "
+                "  AND NOT EXISTS ("
+                "    SELECT 1 FROM budget_ledger o "
+                "    WHERE o.organization_id = l.organization_id "
+                "      AND o.submission_id = l.submission_id "
+                "      AND o.entry_type IN ('commit', 'release')"
+                "  )"
+            ),
+            {"org": ctx.organization_id},
+        )
+    ).one()
+    retained_row = (
+        await ctx.session.execute(
+            sql(
+                "SELECT "
+                " count(*) FILTER (WHERE terminal IS NULL) AS open,"
+                " count(*) FILTER (WHERE terminal IS NOT NULL) AS resolved "
+                "FROM ("
+                "  SELECT l.submission_id,"
+                "    (SELECT o.entry_type FROM budget_ledger o"
+                "     WHERE o.organization_id = l.organization_id"
+                "       AND o.submission_id = l.submission_id"
+                "       AND o.entry_type IN ('commit', 'release') LIMIT 1) AS terminal "
+                "  FROM budget_ledger l"
+                "  WHERE l.organization_id = :org AND l.entry_type = 'reserve'"
+                "    AND l.submission_id IS NOT NULL"
+                "    AND EXISTS (SELECT 1 FROM budget_ledger r"
+                "      WHERE r.organization_id = l.organization_id"
+                "        AND r.submission_id = l.submission_id"
+                "        AND r.entry_type = 'retain')"
+                ") retained"
+            ),
+            {"org": ctx.organization_id},
+        )
+    ).one()
+    overshoot_row = (
+        await ctx.session.execute(
+            sql(
+                "SELECT count(*) AS calls,"
+                " COALESCE(sum(overshoot_tokens), 0) AS tokens,"
+                " COALESCE(sum(overshoot_cost_usd), 0) AS cost_usd "
+                "FROM budget_ledger WHERE organization_id = :org AND entry_type = 'commit'"
+                " AND (COALESCE(overshoot_tokens, 0) > 0"
+                "      OR COALESCE(overshoot_cost_usd, 0) > 0)"
+            ),
+            {"org": ctx.organization_id},
+        )
+    ).one()
+    late_row = (
+        await ctx.session.execute(
+            sql(
+                "SELECT count(*) AS calls, COALESCE(sum(c.cost_usd), 0) AS cost_usd "
+                "FROM budget_ledger c WHERE c.organization_id = :org"
+                " AND c.entry_type = 'commit' AND EXISTS ("
+                "   SELECT 1 FROM budget_ledger r WHERE r.organization_id = c.organization_id"
+                "     AND r.submission_id = c.submission_id AND r.entry_type = 'release')"
+            ),
+            {"org": ctx.organization_id},
+        )
+    ).one()
+    mismatch_row: Any = (
+        await ctx.session.execute(
+            sql(
+                "WITH open_holds AS ("
+                "  SELECT l.budget_id, COALESCE(sum(l.tokens), 0) AS tokens,"
+                "         COALESCE(sum(l.cost_usd), 0) AS cost "
+                "  FROM budget_ledger l"
+                "  WHERE l.organization_id = :org AND l.entry_type = 'reserve'"
+                "    AND l.submission_id IS NOT NULL"
+                "    AND NOT EXISTS (SELECT 1 FROM budget_ledger o"
+                "      WHERE o.organization_id = l.organization_id"
+                "        AND o.submission_id = l.submission_id"
+                "        AND o.entry_type IN ('commit', 'release'))"
+                "  GROUP BY l.budget_id)"
+                " SELECT count(*) FROM budgets b"
+                " LEFT JOIN open_holds o ON o.budget_id = b.id"
+                " WHERE b.organization_id = :org"
+                "   AND (b.reserved_tokens <> COALESCE(o.tokens, 0)"
+                "        OR b.reserved_cost_usd <> COALESCE(o.cost, 0))"
+            ),
+            {"org": ctx.organization_id},
+        )
+    ).scalar_one()
+    orphan_row: Any = (
+        await ctx.session.execute(
+            sql(
+                "SELECT count(*) FROM budget_ledger c"
+                " WHERE c.organization_id = :org AND c.entry_type = 'commit'"
+                "   AND c.submission_id IS NOT NULL"
+                "   AND NOT EXISTS (SELECT 1 FROM model_usage m"
+                "     WHERE m.organization_id = c.organization_id"
+                "       AND m.submission_id = c.submission_id)"
+            ),
+            {"org": ctx.organization_id},
+        )
+    ).scalar_one()
 
     return {
         "agents_with_elevated_autonomy": int(elevated_agents),
@@ -281,6 +395,18 @@ async def governance_summary(ctx: ApiContext = Depends(get_context)) -> dict[str
         "blocked_tasks": int(blocked_tasks),
         "total_cost_usd": float(total_cost),
         "total_tokens": int(total_tokens),
+        "unverified_model_calls": int(unverified_calls),
+        "open_budget_holds": int(open_hold_row.holds),
+        "held_cost_usd": float(open_hold_row.cost_usd),
+        "retained_open_holds": int(retained_row.open),
+        "retained_resolved_holds": int(retained_row.resolved),
+        "overshoot_calls": int(overshoot_row.calls),
+        "overshoot_tokens": int(overshoot_row.tokens),
+        "overshoot_cost_usd": float(overshoot_row.cost_usd),
+        "late_settlements": int(late_row.calls),
+        "late_settlement_cost_usd": float(late_row.cost_usd),
+        "counter_mismatch_budgets": int(mismatch_row),
+        "orphan_settled_calls": int(orphan_row),
     }
 
 

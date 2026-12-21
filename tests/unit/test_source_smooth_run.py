@@ -160,6 +160,7 @@ class _ScriptedGateway:
 
     def __init__(self, responses: list[ModelResponse]) -> None:
         self._responses = list(responses)
+        self.all_responses = list(responses)
         self.requests: list[Any] = []
         self.closed = False
 
@@ -171,7 +172,13 @@ class _ScriptedGateway:
         assert request.tools[0]["function"]["name"] == "submit_evidence"
         assert request.max_provider_retries == 0
         assert request.caller_validates_output is True
-        return self._responses.pop(0)
+        response = self._responses.pop(0)
+        # This fake stands in for the provider adapter, which is what installs
+        # a usage verdict in production. The counts here are known by
+        # construction, so mark them trusted explicitly rather than relying on
+        # "no verdict" meaning "free".
+        response.usage_is_measured = True
+        return response
 
     async def aclose(self) -> None:
         self.closed = True
@@ -444,7 +451,16 @@ async def test_live_quote_chain_recovers_within_five_turns() -> None:
     assert len(gateway.requests) == 4
     assert gateway.requests[1].excluded_candidates == frozenset()
     assert gateway.requests[2].excluded_candidates == frozenset()
-    assert gateway.requests[2].max_output_tokens == gateway.requests[1].max_output_tokens * 2
+    assert gateway.requests[2].max_output_tokens == min(
+        gateway.requests[1].max_output_tokens * 2,
+        _context().budget.max_tokens
+        - sum(
+            response.usage.input_tokens
+            + response.usage.output_tokens
+            + response.usage.reasoning_tokens
+            for response in gateway.all_responses[:2]
+        ),
+    )
     # The weak summary is DOTS's second failure, so turn 4 excludes DOTS and
     # the repair goes to the other candidate -- still inside the budget.
     assert gateway.requests[3].excluded_candidates == frozenset({DOTS})
@@ -705,7 +721,16 @@ async def test_first_truncation_still_expands_after_an_earlier_protocol_failure(
     bad.finish_reason = "length"
     gateway = _ScriptedGateway([_nvidia_text_shaped_prose(), bad, _call(_review_report())])
     await SourceDocumentRuntime(gateway, _review_context()).execute(_context().task, _context())
-    assert gateway.requests[2].max_output_tokens == gateway.requests[1].max_output_tokens * 2
+    assert gateway.requests[2].max_output_tokens == min(
+        gateway.requests[1].max_output_tokens * 2,
+        _context().budget.max_tokens
+        - sum(
+            response.usage.input_tokens
+            + response.usage.output_tokens
+            + response.usage.reasoning_tokens
+            for response in gateway.all_responses[:2]
+        ),
+    )
     assert NVIDIA not in gateway.requests[2].excluded_candidates
 
 
@@ -894,3 +919,87 @@ async def test_source_runtime_preserves_only_explicit_human_context_in_actual_mo
     assert original == original_before
     assert source_context == source_before
     assert gateway.closed
+
+
+async def test_source_language_follows_explicit_goal_and_keeps_quotes_verbatim():
+    report = _review_report()
+    report["summary"] = (
+        "The reviewed documents require certified valves; supplier B lacks certification."
+    )
+    report["findings"][0]["text"] = "The brief requires twelve certified valves."
+    report["findings"][1]["text"] = "Supplier B lacks the mandatory certificate."
+    report["limitations"] = [
+        "This is a scripted translation regression, not live model acceptance."
+    ]
+    gateway = _ScriptedGateway([_call(report)])
+    context = _context()
+    goal = "Review this Vietnamese source and write the explanations in English."
+    task = context.task.model_copy(update={"goal": goal})
+    result = await SourceDocumentRuntime(gateway, _review_context()).execute(
+        task, context.model_copy(update={"task": task})
+    )
+    instructions = gateway.requests[0].system_instructions
+    assert "Follow the output language explicitly requested by the task goal" in instructions
+    assert "otherwise use the sources' predominant language" in instructions
+    assert "keep every quotation verbatim in the source language" in instructions
+    assert "Vietnamese here" not in instructions
+    assert goal in gateway.requests[0].prompt
+    assert result.output["summary"] == report["summary"]
+    assert result.output["findings"][0]["quote"] == _review_report()["findings"][0]["quote"]
+
+
+async def test_sales_missing_rubric_prompt_requires_question_not_estimated_score():
+    question = {
+        "question": "Which scoring scale and threshold are authorized?",
+        "missing": ["scoring rubric"],
+        "reason": "The SOP requires a score but sources lack the rubric.",
+    }
+    response = _call(question)
+    response.tool_calls[0]["function"]["name"] = "request_input"
+    gateway = _ScriptedGateway([response])
+    context = _context()
+    task = context.task.model_copy(
+        update={"input": {"sop_code": "ONX-FO-BD-SOP-001", "sop_keys": ["score"]}}
+    )
+    result = await SourceDocumentRuntime(gateway, _review_context()).execute(
+        task, context.model_copy(update={"task": task})
+    )
+    assert result.status.value == "needs_input"
+    assert result.output == {"request_input": question}
+    prompt = gateway.requests[0].system_instructions
+    assert "Never invent an estimated score" in prompt
+    assert "call request_input for the missing rubric" in prompt
+    assert "Never concatenate separate lines" in prompt
+    schema = gateway.requests[0].tools[0]["function"]["parameters"]
+    assert schema["properties"]["deliverables"]["required"] == ["score"]
+
+
+async def test_source_task_keeps_original_requested_hr_deliverable_in_runtime_prompt():
+    gateway = _ScriptedGateway([_call(_review_report())])
+    goal = "Draft a Vietnamese onboarding checklist with owners and due dates for HR review."
+    context = _context()
+    task = context.task.model_copy(update={"goal": goal})
+    context = context.model_copy(update={"task": task})
+    result = await SourceDocumentRuntime(gateway, _review_context()).execute(task, context)
+    assert result.status.value == "completed"
+    prompt = gateway.requests[0].prompt
+    assert goal in prompt
+    instructions = gateway.requests[0].system_instructions
+    assert "complete usable deliverable" in instructions
+    assert "Findings are supporting evidence" in instructions
+    assert "mark a draft as a draft" in instructions
+    assert "human-only decisions" in instructions
+
+
+async def test_degenerate_live_hr_submission_gets_actionable_repair_feedback() -> None:
+    """Replay the actual DOTS punctuation-only artifact; never accept it as HR work."""
+    bad = _call({"findings": [], "limitations": [], "summary": ":"})
+    gateway = _ScriptedGateway([bad, _call(_review_report())])
+    result = await SourceDocumentRuntime(gateway, _review_context()).execute(
+        _context().task, _context()
+    )
+    assert result.output == _review_report()
+    assert len(gateway.requests) == 2
+    assert "at least 20 non-padding characters" in gateway.requests[1].prompt
+    assert "punctuation alone is not a report" in gateway.requests[1].prompt
+    assert '"summary": ":"' in gateway.requests[1].prompt

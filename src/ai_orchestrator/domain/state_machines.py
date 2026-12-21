@@ -40,6 +40,7 @@ class Transition(StrEnum):
     REQUEST_INPUT = "request_input"
     PROVIDE_INPUT = "provide_input"
     REQUEST_APPROVAL = "request_approval"
+    REQUEST_CHANGES = "request_changes"
     APPROVAL_GRANTED = "approval_granted"
     APPROVAL_REJECTED = "approval_rejected"
     CANCEL = "cancel"
@@ -111,8 +112,21 @@ TASK_TRANSITIONS: Final[Mapping[TaskStatus, Mapping[Transition, TaskStatus]]] = 
     TaskStatus.WAITING_FOR_APPROVAL: {
         Transition.APPROVAL_GRANTED: TaskStatus.RUNNING,
         Transition.APPROVAL_REJECTED: TaskStatus.FAILED,
+        # A review-only artifact that a person sends back is not a failed run.
+        # The draft remains readable and the next attempt is a new source
+        # revision, so "needs changes" is a distinct state rather than a failure.
+        Transition.REQUEST_CHANGES: TaskStatus.NEEDS_CHANGES,
+        # "Ask the agent" on a local approval. The approval row records the
+        # question; the task moves to the normal clarification state so the
+        # person can supply context and resume it. Without this the approval
+        # leaves `pending` and the task waits on a decision nobody can make.
+        Transition.REQUEST_INPUT: TaskStatus.WAITING_FOR_INPUT,
         Transition.EXPIRE: TaskStatus.EXPIRED,
         Transition.CANCEL: TaskStatus.CANCELED,
+    },
+    TaskStatus.NEEDS_CHANGES: {
+        Transition.CANCEL: TaskStatus.CANCELED,
+        Transition.EXPIRE: TaskStatus.EXPIRED,
     },
     TaskStatus.COMPLETED: {},
     TaskStatus.FAILED: {},
